@@ -1,10 +1,9 @@
 """
 Loom Fabric Enterprise API & Executive Cockpit (`loom_enterprise/gateway/app.py`).
 
-Provides a clean, production-grade FastAPI service with:
+Focused enterprise gateway providing:
 - Zero-Trust PII/credential scrubbing (`/v1/privacy/scrub`)
 - Auto-discovered hardware telemetry (`/v1/telemetry/hardware`)
-- Parametric 3D CAD `.stl` & `.step` generation (`/v1/cad/export`)
 - Atomic SQLite WAL state endpoints (`/v1/state/wal_status`, `/v1/state/{namespace}`)
 - Offline Ed25519 license verification (`/v1/license/status`)
 """
@@ -13,7 +12,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-import tempfile
 import time
 from typing import Any, Dict, Optional
 
@@ -21,7 +19,6 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from loom_enterprise.cad.cad_kernel import generate_archetype_mesh, write_binary_stl, write_step_ap214
 from loom_enterprise.licensing.license_gate import LicenseError, verify_license_file
 from loom_enterprise.privacy.scrubber import TorqueScrubber
 from loom_enterprise.state.state_store import SQLiteWALStateStore
@@ -30,7 +27,7 @@ from loom_enterprise.telemetry.hardware import get_hardware_snapshot
 app = FastAPI(
     title="Loom Fabric Enterprise",
     version="1.0.0",
-    description="Zero-Trust AI Privacy Gateway, Atomic WAL State Plane, Hardware Telemetry & Parametric CAD",
+    description="Zero-Trust AI Privacy Gateway, Atomic WAL State Plane & Hardware Auto-Discovery",
 )
 
 _scrubber = TorqueScrubber()
@@ -41,12 +38,6 @@ _state_store = SQLiteWALStateStore(
 
 class ScrubRequest(BaseModel):
     text: str
-
-
-class CadExportRequest(BaseModel):
-    archetype: str = "gyroid"
-    format: str = "step"
-    resolution: int = 16
 
 
 @app.get("/health")
@@ -68,34 +59,6 @@ def scrub_text(req: ScrubRequest) -> Dict[str, Any]:
 @app.get("/v1/telemetry/hardware")
 def telemetry_hardware() -> Dict[str, Any]:
     return get_hardware_snapshot()
-
-
-@app.post("/v1/cad/export")
-def cad_export(req: CadExportRequest) -> Dict[str, Any]:
-    """Generates parametric 3D geometry and exports binary STL or ISO-10303-21 STEP."""
-    fmt = req.format.lower()
-    if fmt not in ("stl", "step"):
-        raise HTTPException(status_code=400, detail="format must be 'stl' or 'step'")
-    mesh = generate_archetype_mesh(req.archetype, resolution=max(8, min(32, req.resolution)))
-    with tempfile.TemporaryDirectory() as tmp:
-        out_path = Path(tmp) / f"part.{fmt}"
-        if fmt == "stl":
-            write_binary_stl(out_path, mesh)
-            size_bytes = out_path.stat().st_size
-            preview = f"<binary STL {size_bytes} bytes>"
-        else:
-            write_step_ap214(out_path, mesh, title=req.archetype.upper())
-            txt = out_path.read_text(encoding="utf-8")
-            size_bytes = len(txt.encode("utf-8"))
-            preview = "\n".join(txt.splitlines()[:12])
-    return {
-        "archetype": req.archetype,
-        "format": fmt,
-        "triangles": int(mesh.get("triangle_count", len(mesh.get("faces", [])))),
-        "vertices": int(mesh.get("vertex_count", len(mesh.get("vertices", [])))),
-        "bytes": size_bytes,
-        "preview": preview,
-    }
 
 
 @app.get("/v1/state/wal_status")
@@ -136,9 +99,9 @@ def executive_cockpit() -> HTMLResponse:
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
   .card { background: #0f172a; border: 1px solid #1e293b; border-radius: 10px; padding: 16px; }
   .card h3 { margin: 0 0 10px; font-size: 14px; color: #38bdf8; text-transform: uppercase; letter-spacing: .04em; }
-  textarea, select { width: 100%; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 8px; box-sizing: border-box; font-family: monospace; font-size: 12px; }
+  textarea { width: 100%; background: #020617; color: #e2e8f0; border: 1px solid #334155; border-radius: 6px; padding: 8px; box-sizing: border-box; font-family: monospace; font-size: 12px; }
   button { margin-top: 8px; background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-weight: 700; cursor: pointer; }
-  pre { background: #020617; border: 1px solid #1e293b; border-radius: 6px; padding: 10px; font-size: 11px; overflow: auto; max-height: 180px; }
+  pre { background: #020617; border: 1px solid #1e293b; border-radius: 6px; padding: 10px; font-size: 11px; overflow: auto; max-height: 200px; }
 </style>
 </head>
 <body>
@@ -146,7 +109,7 @@ def executive_cockpit() -> HTMLResponse:
   <div class="hdr">
     <div>
       <div class="title">Loom Fabric Enterprise</div>
-      <div style="font-size:12px;color:#94a3b8;">Zero-Trust AI Privacy • Auto-Discovered Telemetry • SQLite WAL State • Parametric 3D CAD</div>
+      <div style="font-size:12px;color:#94a3b8;">Zero-Trust AI Privacy Gateway • Auto-Discovered Hardware Telemetry • Atomic SQLite WAL State</div>
     </div>
     <div class="pill" id="lic-pill">Checking License...</div>
   </div>
@@ -163,10 +126,9 @@ def executive_cockpit() -> HTMLResponse:
       <pre id="hw-out">Loading...</pre>
     </div>
     <div class="card">
-      <h3>3. Parametric 3D CAD Export</h3>
-      <select id="cad-arch"><option value="gyroid">Gyroid Heat Exchanger</option><option value="flexure">Flexure Bracket</option><option value="cavity">RF Cavity</option></select>
-      <button onclick="runCad()">Generate STEP Metadata</button>
-      <pre id="cad-out">Click to generate parametric geometry.</pre>
+      <h3>3. Atomic WAL State Plane</h3>
+      <button onclick="loadWal()">Check WAL Health</button>
+      <pre id="wal-out">Click to inspect SQLite WAL status.</pre>
     </div>
   </div>
 </div>
@@ -175,20 +137,20 @@ async function loadInit() {
   const l = await (await fetch('/v1/license/status')).json();
   document.getElementById('lic-pill').innerText = l.licensed ? 'LICENSED: ' + l.payload.org : 'EVALUATION MODE (BSL-1.1)';
   loadHw();
+  loadWal();
 }
 async function loadHw() {
   const h = await (await fetch('/v1/telemetry/hardware')).json();
   document.getElementById('hw-out').innerText = JSON.stringify(h, null, 2);
 }
+async function loadWal() {
+  const w = await (await fetch('/v1/state/wal_status')).json();
+  document.getElementById('wal-out').innerText = JSON.stringify(w, null, 2);
+}
 async function runScrub() {
   const text = document.getElementById('scrub-in').value;
   const r = await (await fetch('/v1/privacy/scrub', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({text})})).json();
   document.getElementById('scrub-out').innerText = JSON.stringify(r, null, 2);
-}
-async function runCad() {
-  const archetype = document.getElementById('cad-arch').value;
-  const r = await (await fetch('/v1/cad/export', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({archetype, format:'step', resolution:12})})).json();
-  document.getElementById('cad-out').innerText = JSON.stringify(r, null, 2);
 }
 loadInit();
 </script>

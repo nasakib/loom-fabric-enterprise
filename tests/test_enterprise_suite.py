@@ -29,11 +29,6 @@ def test_enterprise_endpoints_and_ui():
     assert r_hw.status_code == 200
     assert "gpus" in r_hw.json()
 
-    r_cad = client.post("/v1/cad/export", json={"archetype": "gyroid", "format": "step", "resolution": 10})
-    assert r_cad.status_code == 200
-    assert r_cad.json()["triangles"] > 0
-    assert "ISO-10303-21;" in r_cad.json()["preview"]
-
     r_wal = client.get("/v1/state/wal_status")
     assert r_wal.status_code == 200
     assert r_wal.json()["journal_mode"] == "WAL"
