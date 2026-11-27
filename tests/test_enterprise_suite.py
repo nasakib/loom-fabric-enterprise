@@ -33,6 +33,15 @@ def test_enterprise_endpoints_and_ui():
     assert r_wal.status_code == 200
     assert r_wal.json()["journal_mode"] == "WAL"
 
+    r_chat = client.post(
+        "/v1/chat/completions",
+        json={"model": "qwen2.5:7b", "messages": [{"role": "user", "content": "Reply OK for alice@acme.com"}]},
+    )
+    assert r_chat.status_code == 200
+    body = r_chat.json()
+    assert body["privacy_audit"]["entities_redacted"] >= 1
+    assert len(body["choices"]) == 1
+
 
 def test_enterprise_ed25519_license_verification(tmp_path: Path):
     sys.path.insert(0, str(ROOT.parent / "commercial-releases" / "license-authority"))

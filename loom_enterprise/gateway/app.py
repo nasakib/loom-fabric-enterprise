@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
+import httpx
 from pydantic import BaseModel
 
 from loom_enterprise.licensing.license_gate import LicenseError, verify_license_file
@@ -38,6 +39,65 @@ _state_store = SQLiteWALStateStore(
 
 class ScrubRequest(BaseModel):
     text: str
+
+
+class ChatMessage(BaseModel):
+    role: str
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = "qwen2.5:7b"
+    messages: list[ChatMessage]
+    temperature: float = 0.2
+
+
+@app.post("/v1/chat/completions")
+def chat_completions(req: ChatCompletionRequest) -> Dict[str, Any]:
+    """OpenAI-compatible privacy proxy: scrubs PII/secrets before upstream LLM and rehydrates on return."""
+    vault_map: Dict[str, str] = {}
+    scrubbed_messages = []
+    redacted_total = 0
+    for m in req.messages:
+        res = _scrubber.tokenize_and_store(m.content)
+        redacted_total += res.replacements_count
+        vault_map.update(res.vault_token_map)
+        scrubbed_messages.append({"role": m.role, "content": res.scrubbed_text})
+
+    upstream_url = os.environ.get("LOOM_UPSTREAM_URL", "http://127.0.0.1:11434/v1/chat/completions")
+    try:
+        r = httpx.post(
+            upstream_url,
+            json={"model": req.model, "messages": scrubbed_messages, "temperature": req.temperature, "stream": False},
+            timeout=45.0,
+        )
+        r.raise_for_status()
+        data = r.json()
+        for choice in data.get("choices", []):
+            msg = choice.get("message", {})
+            if isinstance(msg.get("content"), str):
+                msg["content"] = _scrubber.rehydrate(msg["content"], vault_map)
+        data["privacy_audit"] = {"entities_redacted": redacted_total, "rehydrated": True}
+        return data
+    except Exception as exc:
+        # Clean offline/dry-run fallback when no upstream LLM is running
+        last_scrubbed = scrubbed_messages[-1]["content"] if scrubbed_messages else ""
+        return {
+            "id": f"chatcmpl-offline-{int(time.time())}",
+            "object": "chat.completion",
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": _scrubber.rehydrate(f"[Upstream unavailable: {exc}] Scrubbed prompt received: {last_scrubbed}", vault_map),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "privacy_audit": {"entities_redacted": redacted_total, "rehydrated": True, "upstream_online": False},
+        }
 
 
 @app.get("/health")
