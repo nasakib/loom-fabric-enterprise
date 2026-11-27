@@ -1,0 +1,6 @@
+[project]
+name = "loom-fabric-enterprise"
+version = "1.0.0"
+description = "Enterprise AI Privacy Gateway, Atomic WAL State Plane, Hardware Auto-Discovery & Parametric 3D CAD"
+requires-python = ">=3.11"
+dependencies = ["fastapi", "uvicorn", "cryptography", "numpy", "psutil", "pydantic", "httpx"]
