@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package and test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Verify zero external loom.* imports
+        run: |
+          python -c "import pathlib, re; hits=[str(p) for p in pathlib.Path('loom_enterprise').rglob('*.py') if re.search(r'(^|\s)(from loom\.|import loom\b)', p.read_text(encoding='utf-8'))]; assert not hits, hits; print('STANDALONE_OK')"
+
+      - name: Run self-contained pytest suite
+        run: pytest tests/test_enterprise_suite.py -v
+
+      - name: Verify demo seed CLI
+        run: python -m loom_enterprise.demo --seed-only --db /tmp/ci_demo.db

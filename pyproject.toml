@@ -1,6 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "loom-fabric-enterprise"
-version = "1.0.0"
-description = "Enterprise AI Privacy Gateway, Atomic WAL State Plane, Hardware Auto-Discovery & Parametric 3D CAD"
+version = "1.1.0"
+description = "Zero-Trust AI Privacy Gateway, Tamper-Evident Audit Ledger, Atomic WAL State Plane & Hardware Telemetry"
 requires-python = ">=3.11"
-dependencies = ["fastapi", "uvicorn", "cryptography", "numpy", "psutil", "pydantic", "httpx"]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "cryptography>=42.0",
+    "psutil>=5.9",
+    "pydantic>=2.7",
+    "httpx>=0.27",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+loom-enterprise = "loom_enterprise.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["loom_enterprise*"]

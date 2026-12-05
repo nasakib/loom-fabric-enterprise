@@ -32,3 +32,11 @@ Think of **`loom-fabric-enterprise`** as a **turnkey, move-in-ready house**: cle
 | **Pro / Team** | Startups & dev teams | **$49/seat/mo** or **$499/node/mo** |
 | **Enterprise Air-Gapped** | Healthcare, legal, finance, defense | **$15,000+/yr site license** (offline `.lic` + compiled binaries) |
 | **OEM** | Software/hardware vendors embedding the proxy | **Custom annual royalty** |
+
+---
+
+## 4. Technical Proof & Supporting Artifacts
+- **Drop-In Multi-Protocol Proxy**: Supports both OpenAI (`/v1/chat/completions`, `/v1/models`) and Anthropic (`/v1/messages`).
+- **Tamper-Evident Audit Chain**: Verify cryptographic hash integrity anytime via `GET /v1/audit/verify` or `loom-enterprise audit-verify`, and export JSON/CSV via `GET /v1/audit/export` (`enterprise_compliance`).
+- **Price Sheet & Feature Mapping**: See [PRICING.md](PRICING.md).
+- **Security Threat Model & Scrubber Boundaries**: See [THREAT_MODEL.md](THREAT_MODEL.md).

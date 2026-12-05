@@ -1,8 +1,8 @@
 """
 One-command demo launcher for Loom Fabric Enterprise (`python -m loom_enterprise.demo`).
 
-Seeds an isolated SQLite WAL demo database, prints a ready-to-paste PII scrub
-sample payload, optionally opens the Executive Cockpit, and starts Uvicorn on :8087.
+Seeds an isolated SQLite WAL demo database and initial tamper-evident audit
+chain entries, prints a sample PII scrub payload, and starts Uvicorn on :8087.
 """
 
 from __future__ import annotations
@@ -11,9 +11,11 @@ import argparse
 import os
 from pathlib import Path
 import time
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 import webbrowser
 
+from loom_enterprise.audit.ledger import TamperEvidentAuditLedger
+from loom_enterprise.privacy.scrubber import RehydrationVault, TorqueScrubber
 from loom_enterprise.state.state_store import SQLiteWALStateStore
 
 SAMPLE_PII_PROMPT = (
@@ -23,7 +25,7 @@ SAMPLE_PII_PROMPT = (
 
 
 def seed_demo_state(db_path: Path) -> Dict[str, Any]:
-    """Seeds isolated demo tenant state into SQLite WAL."""
+    """Seeds isolated demo tenant state and initial audit events into SQLite WAL."""
     store = SQLiteWALStateStore(db_path=db_path)
     now = time.time()
     store.set_state(
@@ -50,17 +52,48 @@ def seed_demo_state(db_path: Path) -> Dict[str, Any]:
             "seeded_at": now,
         },
     )
-    return store.get_wal_status()
+
+    ledger = TamperEvidentAuditLedger(db_path=db_path)
+    ver = ledger.verify_chain()
+    if ver["checked_events"] == 0:
+        samples = [
+            ("/v1/chat/completions", "qwen2.5:7b", SAMPLE_PII_PROMPT),
+            ("/v1/messages", "claude-sonnet-4-5", "Forward invoice for bob@client.org with SSN 123-45-6789"),
+        ]
+        for ep, model, raw in samples:
+            vault = RehydrationVault()
+            try:
+                res = TorqueScrubber(vault=vault).tokenize_and_store(raw)
+                ledger.record(
+                    endpoint=ep,
+                    model=model,
+                    upstream_host="demo-seed",
+                    policy_profile="standard",
+                    license_org="evaluation",
+                    entities_redacted=res.replacements_count,
+                    categories=res.categories,
+                    prompt_text=raw,
+                    scrubbed_text=res.scrubbed_text,
+                    rehydrated=True,
+                    upstream_online=False,
+                    latency_ms=1.2,
+                )
+            finally:
+                vault.clear()
+
+    wal_status = store.get_wal_status()
+    wal_status["audit_chain"] = ledger.verify_chain()
+    return wal_status
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Start the Loom Fabric Enterprise one-command demo.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8087)
     parser.add_argument("--db", default="", help="Override SQLite WAL path (defaults to ./data/enterprise_state.db)")
     parser.add_argument("--no-browser", action="store_true", help="Do not open browser automatically")
     parser.add_argument("--seed-only", action="store_true", help="Seed demo DB and exit without starting HTTP server")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     repo_root = Path(__file__).resolve().parents[1]
     db_path = Path(args.db) if args.db else (repo_root / "data" / "enterprise_state.db")
@@ -68,7 +101,7 @@ def main() -> int:
 
     wal_status = seed_demo_state(db_path)
     url = f"http://{'127.0.0.1' if args.host == '0.0.0.0' else args.host}:{args.port}/"
-    print(f"[demo] SQLite {wal_status['journal_mode']} seeded at {db_path}")
+    print(f"[demo] SQLite {wal_status['journal_mode']} seeded at {db_path} (audit events: {wal_status['audit_chain']['checked_events']})")
     print(f"[demo] Sample PII prompt: {SAMPLE_PII_PROMPT}")
     print(f"[demo] Executive Cockpit: {url}")
 

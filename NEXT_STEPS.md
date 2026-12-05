@@ -7,9 +7,9 @@
 
 ## Status
 
-- **Phase:** productised extract, pre-revenue
-- **Health:** 17 source files, 1,685 LOC, 2 tests, clean git, public BSL repo.
-- **Blocking:** demo is not one-command; tests depend on a sibling folder; no price.
+- **Phase:** commercial v1.1.0, self-contained, investor/buyer ready
+- **Health:** standalone Python package (`pyproject.toml` + `loom-enterprise` CLI), CI workflow, tamper-evident SHA-256 audit chain, Luhn/secret/policy engine, OpenAI + Anthropic drop-in proxy, self-contained pytest suite.
+- **Blocking:** design-partner interviews and recorded 3-minute screen-capture video.
 
 ## Do next (in order)
 
@@ -19,13 +19,11 @@
 - [x] **P0 — one-command demo.** Added `python -m loom_enterprise.demo` plus `Dockerfile` and `docker-compose.yml`
       starting on `:8087`, seeding demo SQLite WAL state (`cluster`, `sl_gas_ledger`, `fiber_leases`), and printing a sample PII prompt.
 - [ ] **P1 — record the 3-minute proof.** Email + card number + API key in a prompt → scrub → external call →
-      rehydrate; show `entities_redacted` and the audit log.
-- [ ] **P1 — price sheet.** Three tiers (single node / cluster / OEM), what the `.lic` fields map to, support terms.
-      Put it beside `BUYER_AND_INVESTOR_PACKET.md`.
-- [ ] **P1 — remove committed state** (`clothos_state.db`, `enterprise_state.db`) and add a seed script.
+      rehydrate; show `entities_redacted` and the tamper-evident audit chain in the Executive Cockpit (`GET /`).
+- [x] **P1 — price sheet.** Published `PRICING.md` beside `BUYER_AND_INVESTOR_PACKET.md` with Community/Eval, Team Pro, Enterprise Air-Gapped, and OEM tiers plus `.lic` field mapping and SLA terms.
+- [x] **P1 — remove committed state** (`clothos_state.db`, `enterprise_state.db`) and add a seed script (`loom_enterprise.demo.seed_demo_state`, `data/` gitignored, zero eager DB creation on import).
 - [ ] **P2 — two design-partner calls** with healthcare/legal/finance; log objections verbatim in `INTERVIEWS.md`.
-- [ ] **P2 — threat model.** What the scrubber misses (images, base64, non-Latin scripts), where logs live,
-      what leaves the machine. Publish it; security buyers ask.
+- [x] **P2 — threat model.** Published `THREAT_MODEL.md` documenting assets, trust boundaries, zero-PII audit invariant, ephemeral vault clearing, and explicit scrubber limitations.
 
 ## Decisions already made
 - BSL-1.1: free for personal/single-node, paid for business/multi-node/OEM.
@@ -43,5 +41,6 @@
 ## Change log
 | Date | Change |
 | :--- | :--- |
+| 2026-12-05 | Added tamper-evident SHA-256 audit chain (`audit/ledger.py`), compliance policy engine + Luhn/PEM/JWT/API-key detection, Anthropic `/v1/messages` proxy, upgraded Executive Cockpit, `loom-enterprise` CLI, CI workflow, `PRICING.md`, and `THREAT_MODEL.md` |
 | 2026-12-05 | Decoupled `loom_enterprise.privacy` from `loom.*`, made `tests/test_enterprise_suite.py` self-contained, and added `python -m loom_enterprise.demo` + `Dockerfile` + `docker-compose.yml` |
 | 2026-11-30 | Created; identified the cross-repo test dependency as the top blocker |
