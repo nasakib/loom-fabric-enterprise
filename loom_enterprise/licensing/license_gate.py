@@ -22,7 +22,8 @@ class LicenseError(PermissionError):
 
 
 def _load_public_key() -> Ed25519PublicKey:
-    return Ed25519PublicKey.from_public_bytes(base64.b64decode(EMBEDDED_PUBLIC_KEY_B64))
+    key_b64 = os.environ.get("LOOM_LICENSE_PUBLIC_KEY_B64", "").strip() or EMBEDDED_PUBLIC_KEY_B64
+    return Ed25519PublicKey.from_public_bytes(base64.b64decode(key_b64))
 
 
 def verify_license_file(

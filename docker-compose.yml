@@ -1,0 +1,9 @@
+services:
+  gateway:
+    build: .
+    ports:
+      - "8087:8087"
+    environment:
+      LOOM_ENTERPRISE_DB: /app/data/enterprise_state.db
+    volumes:
+      - ./data:/app/data

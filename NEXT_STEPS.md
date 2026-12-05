@@ -1,7 +1,7 @@
 # NEXT_STEPS — `loom-fabric-enterprise`
 
 > Running document. Update it when you finish something, not when you remember.
-> **Last updated:** 2026-11-30 · **Owner:** Najmos Sakib · **Audit report:** [../_PORTFOLIO/ANALYSIS/02_loom-fabric-enterprise.md]
+> **Last updated:** 2026-12-05 · **Owner:** Najmos Sakib · **Audit report:** [../_PORTFOLIO/ANALYSIS/02_loom-fabric-enterprise.md]
 
 ---
 
@@ -13,11 +13,11 @@
 
 ## Do next (in order)
 
-- [ ] **P0 — make the test suite self-contained.** Replace the `../commercial-releases/license-authority` import
-      with an env var (`LICENSE_AUTHORITY_PATH`) plus a committed **test-only** key pair. A buyer must be able to
-      run `pytest` after cloning.
-- [ ] **P0 — one-command demo.** `docker compose up` (or `python -m loom_enterprise.demo`) that starts on `:8087`,
-      seeds a demo tenant, and opens the cockpit. Include a sample prompt with fake PII.
+- [x] **P0 — make the test suite self-contained.** Replaced the `../commercial-releases/license-authority` import
+      with `LICENSE_AUTHORITY_PATH` override support plus an ephemeral Ed25519 test signer (`LOOM_LICENSE_PUBLIC_KEY_B64`)
+      and decoupled `loom_enterprise.privacy` from `loom-fabric`.
+- [x] **P0 — one-command demo.** Added `python -m loom_enterprise.demo` plus `Dockerfile` and `docker-compose.yml`
+      starting on `:8087`, seeding demo SQLite WAL state (`cluster`, `sl_gas_ledger`, `fiber_leases`), and printing a sample PII prompt.
 - [ ] **P1 — record the 3-minute proof.** Email + card number + API key in a prompt → scrub → external call →
       rehydrate; show `entities_redacted` and the audit log.
 - [ ] **P1 — price sheet.** Three tiers (single node / cluster / OEM), what the `.lic` fields map to, support terms.
@@ -43,4 +43,5 @@
 ## Change log
 | Date | Change |
 | :--- | :--- |
+| 2026-12-05 | Decoupled `loom_enterprise.privacy` from `loom.*`, made `tests/test_enterprise_suite.py` self-contained, and added `python -m loom_enterprise.demo` + `Dockerfile` + `docker-compose.yml` |
 | 2026-11-30 | Created; identified the cross-repo test dependency as the top blocker |

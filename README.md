@@ -5,14 +5,25 @@
 - **License**: Free for personal, academic, and single-node evaluation (`BSL-1.1`). Paid Ed25519 `.lic` key required for business, production, multi-node, or OEM use ([LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
 - **Investor & Commercial Brief**: See [INVESTOR_OVERVIEW.md](INVESTOR_OVERVIEW.md).
 
-## Quickstart
+## Quickstart (One-Command Demo)
 
+### Option A — Local Python
 ```bash
 pip install fastapi uvicorn cryptography psutil pydantic httpx
-uvicorn loom_enterprise.gateway.app:app --host 0.0.0.0 --port 8087
+python -m loom_enterprise.demo
+```
+
+### Option B — Docker Compose
+```bash
+docker compose up --build
 ```
 
 Open `http://127.0.0.1:8087/` for the Executive Cockpit, or `http://127.0.0.1:8087/docs` for OpenAPI docs.
+
+## Running Tests (Self-Contained)
+```bash
+pytest tests/test_enterprise_suite.py -v
+```
 
 ## Core Endpoints
 - `POST /v1/privacy/scrub` — In-flight PII & credential redaction before external LLM calls.

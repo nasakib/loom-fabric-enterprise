@@ -19,7 +19,7 @@ import time
 from typing import Any, Callable, Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DB_PATH = REPO_ROOT / "data" / "clothos_state.db"
+DEFAULT_DB_PATH = REPO_ROOT / "data" / "enterprise_state.db"
 
 LEGACY_JSON_MAP: Dict[str, Path] = {
     "cluster": REPO_ROOT / "cluster.json",
@@ -33,7 +33,7 @@ class SQLiteWALStateStore:
     """Thread-safe and process-safe SQLite Write-Ahead Log (WAL) state backend."""
 
     def __init__(self, db_path: Optional[Path] = None):
-        env_path = os.environ.get("CLOTHOS_STATE_DB")
+        env_path = os.environ.get("LOOM_ENTERPRISE_DB") or os.environ.get("CLOTHOS_STATE_DB")
         self.db_path = Path(env_path) if env_path else (db_path or DEFAULT_DB_PATH)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -149,6 +149,3 @@ class SQLiteWALStateStore:
                         for r in rows
                     },
                 }
-
-
-state_store = SQLiteWALStateStore()

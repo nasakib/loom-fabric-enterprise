@@ -1,8 +1,5 @@
-"""
-Torque package exports for Loom Fabric.
-"""
+"""Zero-trust PII/credential scrubbing and rehydration primitives."""
 
-from loom.torque.scrubber import RehydrationVault, TorqueScrubber
-from loom.torque.router import TorqueRouter
+from loom_enterprise.privacy.scrubber import RehydrationVault, ScrubbedPayload, TorqueScrubber
 
-__all__ = ["RehydrationVault", "TorqueScrubber", "TorqueRouter"]
+__all__ = ["RehydrationVault", "ScrubbedPayload", "TorqueScrubber"]
