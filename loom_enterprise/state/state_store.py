@@ -34,7 +34,12 @@ class SQLiteWALStateStore:
 
     def __init__(self, db_path: Optional[Path] = None):
         env_path = os.environ.get("LOOM_ENTERPRISE_DB") or os.environ.get("CLOTHOS_STATE_DB")
-        self.db_path = Path(env_path) if env_path else (db_path or DEFAULT_DB_PATH)
+        if db_path is not None:
+            self.db_path = Path(db_path)
+        elif env_path:
+            self.db_path = Path(env_path)
+        else:
+            self.db_path = DEFAULT_DB_PATH
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._init_schema()

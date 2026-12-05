@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loom-fabric-enterprise"
-version = "1.1.0"
-description = "Zero-Trust AI Privacy Gateway, Tamper-Evident Audit Ledger, Atomic WAL State Plane & Hardware Telemetry"
+version = "1.2.0"
+description = "Downloadable Self-Networking AI Privacy App, Mesh Routing, Tamper-Evident Audit Ledger & Hardware Telemetry"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",
@@ -21,6 +21,7 @@ dev = ["pytest>=8.0"]
 
 [project.scripts]
 loom-enterprise = "loom_enterprise.cli:main"
+loom-app = "loom_enterprise.app_launcher:main"
 
 [tool.setuptools.packages.find]
 include = ["loom_enterprise*"]

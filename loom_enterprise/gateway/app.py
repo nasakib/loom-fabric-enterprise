@@ -28,6 +28,8 @@ from pydantic import BaseModel, Field
 
 from loom_enterprise.audit.ledger import TamperEvidentAuditLedger
 from loom_enterprise.licensing.license_gate import LicenseError, verify_license_file
+from loom_enterprise.mesh.metering import UsageMeteringLedger
+from loom_enterprise.mesh.network import MeshNetworkManager
 from loom_enterprise.policy.engine import (
     PolicyContext,
     PolicyLicenseRequiredError,
@@ -40,12 +42,14 @@ from loom_enterprise.telemetry.hardware import get_hardware_snapshot
 
 app = FastAPI(
     title="Loom Fabric Enterprise",
-    version="1.1.0",
-    description="Zero-Trust AI Privacy Gateway, Tamper-Evident Audit Ledger, Atomic WAL State Plane & Hardware Telemetry",
+    version="1.2.0",
+    description="Downloadable Self-Networking AI Privacy App, Mesh Routing, Tamper-Evident Audit Ledger & Hardware Telemetry",
 )
 
 _store_cache: Dict[str, SQLiteWALStateStore] = {}
 _ledger_cache: Dict[str, TamperEvidentAuditLedger] = {}
+_mesh_cache: Dict[str, MeshNetworkManager] = {}
+_metering_cache: Dict[str, UsageMeteringLedger] = {}
 
 
 def _resolve_db_path() -> Path:
@@ -73,6 +77,26 @@ def _get_audit_ledger() -> TamperEvidentAuditLedger:
         ledger = TamperEvidentAuditLedger(db_path=db_path)
         _ledger_cache[key] = ledger
     return ledger
+
+
+def _get_mesh_manager() -> MeshNetworkManager:
+    db_path = _resolve_db_path()
+    key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    mgr = _mesh_cache.get(key)
+    if mgr is None:
+        mgr = MeshNetworkManager(store=_get_state_store())
+        _mesh_cache[key] = mgr
+    return mgr
+
+
+def _get_metering_ledger() -> UsageMeteringLedger:
+    db_path = _resolve_db_path()
+    key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    meter = _metering_cache.get(key)
+    if meter is None:
+        meter = UsageMeteringLedger(store=_get_state_store())
+        _metering_cache[key] = meter
+    return meter
 
 
 def _resolve_policy_or_http_error(profile_name: Optional[str], license_path: Optional[str]) -> PolicyContext:
@@ -134,6 +158,24 @@ class AnthropicMessageRequest(BaseModel):
     policy: Optional[str] = None
 
 
+class MeshJoinRequest(BaseModel):
+    node_id: str
+    hostname: Optional[str] = None
+    advertised_url: str
+    hardware: Dict[str, Any] = Field(default_factory=dict)
+    health: Optional[str] = "online"
+
+
+class MeshGossipRequest(BaseModel):
+    sender_id: str
+    peers: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class MeshConnectRequest(BaseModel):
+    seed_url: str
+    advertised_url: Optional[str] = None
+
+
 def _scrub_content_value(content: Any, scrubber: TorqueScrubber) -> Tuple[Any, int, Dict[str, int]]:
     """Scrubs string or Anthropic/OpenAI structured content-block lists."""
     if isinstance(content, str):
@@ -162,7 +204,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ONLINE",
         "service": "Loom Fabric Enterprise",
-        "version": "1.1.0",
+        "version": "1.2.0",
         "timestamp": time.time(),
     }
 
@@ -267,6 +309,11 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
             headers["Authorization"] = f"Bearer {upstream_key}"
 
         upstream_online = False
+        mesh_mgr = _get_mesh_manager()
+        local_node_id = mesh_mgr.get_identity()["node_id"]
+        served_by_node_id = local_node_id
+        routed_host = _extract_host(upstream_url)
+
         try:
             r = httpx.post(
                 upstream_url,
@@ -287,33 +334,68 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
                     msg["content"] = scrubber.rehydrate(msg["content"], vault_map)
             upstream_online = True
         except Exception as exc:
-            last_scrubbed = scrubbed_messages[-1]["content"] if scrubbed_messages else ""
-            if not isinstance(last_scrubbed, str):
-                last_scrubbed = str(last_scrubbed)
-            data = {
-                "id": f"chatcmpl-offline-{int(time.time())}",
-                "object": "chat.completion",
-                "model": req.model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": scrubber.rehydrate(
-                                f"[Upstream unavailable: {exc}] Scrubbed payload verified: {last_scrubbed}",
-                                vault_map,
-                            ),
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
+            peer_handled = False
+            if request.headers.get("X-Loom-Mesh-Hop") != "1":
+                best_peer = mesh_mgr.select_best_peer()
+                if best_peer:
+                    peer_url = str(best_peer["advertised_url"]).rstrip("/")
+                    try:
+                        pr = httpx.post(
+                            f"{peer_url}/v1/chat/completions",
+                            json={
+                                "model": req.model,
+                                "messages": scrubbed_messages,
+                                "temperature": req.temperature,
+                                "policy": "standard",
+                            },
+                            headers={
+                                "Content-Type": "application/json",
+                                "X-Loom-Mesh-Hop": "1",
+                            },
+                            timeout=15.0,
+                        )
+                        pr.raise_for_status()
+                        data = pr.json()
+                        for choice in data.get("choices", []):
+                            msg = choice.get("message", {})
+                            if isinstance(msg.get("content"), str):
+                                msg["content"] = scrubber.rehydrate(msg["content"], vault_map)
+                        upstream_online = True
+                        peer_handled = True
+                        served_by_node_id = str(best_peer["node_id"])
+                        routed_host = f"mesh-peer:{served_by_node_id}"
+                        mesh_mgr.mark_peer_health(served_by_node_id, "online")
+                    except Exception:
+                        mesh_mgr.mark_peer_health(str(best_peer["node_id"]), "degraded")
+
+            if not peer_handled:
+                last_scrubbed = scrubbed_messages[-1]["content"] if scrubbed_messages else ""
+                if not isinstance(last_scrubbed, str):
+                    last_scrubbed = str(last_scrubbed)
+                data = {
+                    "id": f"chatcmpl-offline-{int(time.time())}",
+                    "object": "chat.completion",
+                    "model": req.model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": scrubber.rehydrate(
+                                    f"[Upstream unavailable: {exc}] Scrubbed payload verified: {last_scrubbed}",
+                                    vault_map,
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         audit_event = _get_audit_ledger().record(
             endpoint="/v1/chat/completions",
             model=req.model,
-            upstream_host=_extract_host(upstream_url),
+            upstream_host=routed_host,
             policy_profile=ctx.profile,
             license_org=ctx.license_org,
             entities_redacted=redacted_total,
@@ -324,15 +406,35 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
             upstream_online=upstream_online,
             latency_ms=latency_ms,
         )
+        out_text = "".join(
+            str((c.get("message") or {}).get("content") or "")
+            for c in data.get("choices", [])
+        )
+        usage_receipt = _get_metering_ledger().record_usage(
+            node_id=local_node_id,
+            peer_node_id=served_by_node_id,
+            route="/v1/chat/completions",
+            model=req.model,
+            input_chars=len(scrub_joined),
+            output_chars=len(out_text),
+            entities_scrubbed=redacted_total,
+        )
         data["privacy_audit"] = {
             "entities_redacted": redacted_total,
             "categories": categories,
             "policy": ctx.profile,
             "rehydrated": True,
             "upstream_online": upstream_online,
+            "served_by_node_id": served_by_node_id,
             "scrubbed_preview": scrub_joined[:240],
             "audit_seq": audit_event["seq"],
             "audit_hash": audit_event["entry_hash"],
+        }
+        data["usage_receipt"] = {
+            "receipt_id": usage_receipt["receipt_id"],
+            "estimated_tokens": usage_receipt["estimated_tokens"],
+            "gross_usd": usage_receipt["gross_usd"],
+            "platform_fee_usd": usage_receipt["platform_fee_usd"],
         }
         _apply_audit_headers(response, redacted_total, audit_event)
         return data
@@ -443,6 +545,20 @@ def anthropic_messages(req: AnthropicMessageRequest, request: Request, response:
             "audit_seq": audit_event["seq"],
             "audit_hash": audit_event["entry_hash"],
         }
+        local_node_id = _get_mesh_manager().get_identity()["node_id"]
+        out_chars = sum(
+            len(str(b.get("text") or ""))
+            for b in data.get("content", [])
+            if isinstance(b, dict)
+        )
+        _get_metering_ledger().record_usage(
+            node_id=local_node_id,
+            route="/v1/messages",
+            model=req.model,
+            input_chars=len(scrub_joined),
+            output_chars=out_chars,
+            entities_scrubbed=redacted_total,
+        )
         _apply_audit_headers(response, redacted_total, audit_event)
         return data
     finally:
@@ -538,10 +654,56 @@ def wal_status() -> Dict[str, Any]:
 
 @app.get("/v1/state/{namespace}")
 def state_read(namespace: str) -> Dict[str, Any]:
-    allowed = {"cluster", "fiber_leases", "sl_gas_ledger", "learned_patterns"}
+    allowed = {
+        "cluster",
+        "fiber_leases",
+        "sl_gas_ledger",
+        "learned_patterns",
+        "mesh_identity",
+        "mesh_peers",
+        "mesh_metering",
+    }
     if namespace not in allowed:
         raise HTTPException(status_code=404, detail=f"Unknown namespace: {namespace}")
     return {"namespace": namespace, "data": _get_state_store().get_state(namespace)}
+
+
+@app.get("/v1/mesh/identity")
+def mesh_identity() -> Dict[str, Any]:
+    return _get_mesh_manager().get_identity()
+
+
+@app.get("/v1/mesh/peers")
+def mesh_peers() -> Dict[str, Any]:
+    return _get_mesh_manager().get_network_summary()
+
+
+@app.post("/v1/mesh/join")
+def mesh_join(req: MeshJoinRequest) -> Dict[str, Any]:
+    try:
+        return _get_mesh_manager().accept_join(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/v1/mesh/gossip")
+def mesh_gossip(req: MeshGossipRequest) -> Dict[str, Any]:
+    return _get_mesh_manager().accept_gossip(req.sender_id, req.peers)
+
+
+@app.post("/v1/mesh/connect")
+def mesh_connect(req: MeshConnectRequest) -> Dict[str, Any]:
+    try:
+        return _get_mesh_manager().connect_to_seed(req.seed_url, advertised_url=req.advertised_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Unable to reach seed peer: {exc}") from exc
+
+
+@app.get("/v1/metering/summary")
+def metering_summary(limit: int = Query(default=20, ge=1, le=200)) -> Dict[str, Any]:
+    return _get_metering_ledger().get_summary(limit=limit)
 
 
 @app.get("/v1/license/status")
@@ -579,28 +741,37 @@ def executive_cockpit() -> HTMLResponse:
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Loom Fabric Enterprise — Zero-Trust AI Privacy Gateway</title>
+<title>Loom Fabric Enterprise — Network App</title>
 <style>
   :root { --bg:#070b14; --card:#0e1627; --border:#1e293b; --accent:#38bdf8; --ok:#10b981; --warn:#f59e0b; --bad:#ef4444; --text:#e2e8f0; --muted:#94a3b8; }
   * { box-sizing: border-box; }
-  body { font-family: Inter, Segoe UI, system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 24px; }
-  .wrap { max-width: 1220px; margin: 0 auto; }
-  .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px; }
-  .title { font-size: 22px; font-weight: 800; color: #f8fafc; letter-spacing: -.01em; }
+  body { font-family: Inter, Segoe UI, system-ui, sans-serif; background: var(--bg); color: var(--text); margin: 0; padding: 20px; }
+  .wrap { max-width: 1240px; margin: 0 auto; }
+  .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 14px; }
+  .title { font-size: 21px; font-weight: 800; color: #f8fafc; letter-spacing: -.01em; }
   .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
   .pills { display: flex; flex-wrap: wrap; gap: 8px; }
   .pill { padding: 5px 11px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--card); border: 1px solid #334155; }
   .pill.ok { border-color: rgba(16,185,129,.5); color: #34d399; }
   .pill.bad { border-color: rgba(239,68,68,.5); color: #f87171; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .tab-btn { background: var(--card); color: var(--muted); border: 1px solid var(--border); border-radius: 8px; padding: 9px 15px; font-size: 12px; font-weight: 700; cursor: pointer; }
+  .tab-btn.active { background: #1d4ed8; color: #fff; border-color: #3b82f6; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .stat-box { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .stat-lbl { font-size: 10px; text-transform: uppercase; color: var(--muted); font-weight: 700; letter-spacing: .05em; }
+  .stat-val { font-size: 22px; font-weight: 800; color: #f8fafc; margin-top: 4px; }
   .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; margin-bottom: 16px; }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--accent); text-transform: uppercase; letter-spacing: .05em; display: flex; justify-content: space-between; align-items: center; }
-  textarea, select { width: 100%; background: #030712; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 9px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  textarea, select, input[type=text] { width: 100%; background: #030712; color: var(--text); border: 1px solid #334155; border-radius: 6px; padding: 9px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
   button { background: #2563eb; color: #fff; border: none; border-radius: 6px; padding: 8px 14px; font-size: 12px; font-weight: 700; cursor: pointer; }
   button.sec { background: #1e293b; border: 1px solid #334155; color: var(--text); }
   button.ok { background: #059669; }
-  pre { background: #030712; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 11px; overflow: auto; max-height: 190px; white-space: pre-wrap; word-break: break-word; }
+  pre { background: #030712; border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 11px; overflow: auto; max-height: 210px; white-space: pre-wrap; word-break: break-word; }
   .proof-cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 12px; }
   .proof-box { background: #030712; border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
   .proof-label { font-size: 10px; font-weight: 800; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; }
@@ -614,10 +785,11 @@ def executive_cockpit() -> HTMLResponse:
 <div class="wrap">
   <div class="hdr">
     <div>
-      <div class="title">Loom Fabric Enterprise</div>
-      <div class="sub">Zero-Trust AI Privacy Gateway • OpenAI &amp; Anthropic Drop-In Proxy • SHA-256 Tamper-Evident Audit Chain</div>
+      <div class="title">Loom Fabric Enterprise — Network App</div>
+      <div class="sub">Self-Networking Privacy Mesh • Automatic Peer Failover • Tamper-Evident Audit • Usage Metering</div>
     </div>
     <div class="pills">
+      <div class="pill" id="node-pill">Node: resolving...</div>
       <div class="pill" id="lic-pill">Checking License...</div>
       <div class="pill" id="chain-pill">Checking Audit Chain...</div>
       <div class="pill" id="stat-pill">0 Redactions</div>
@@ -625,95 +797,270 @@ def executive_cockpit() -> HTMLResponse:
     </div>
   </div>
 
-  <div class="card">
-    <h3>
-      <span>1. Live Privacy Proof Workbench (Airlock &rarr; Model &rarr; Rehydrate)</span>
-      <span id="cat-badges"></span>
-    </h3>
-    <textarea id="proof-in" rows="3">Draft onboarding memo for alice@acme.com, billing card 4111-1111-1111-1111, key sk-proj-demo1234567890abcdef, SSN 123-45-6789.</textarea>
-    <div class="row">
-      <label style="font-size:11px;color:var(--muted);">Policy:</label>
-      <select id="policy-sel" style="width:170px;">
-        <option value="standard">standard (Free Tier)</option>
-        <option value="hipaa">hipaa (Enterprise)</option>
-        <option value="pci">pci (Enterprise)</option>
-        <option value="strict">strict (Enterprise)</option>
-      </select>
-      <button onclick="runLiveProof()">Run End-to-End Privacy Proof</button>
-      <button class="sec" onclick="runScrubOnly()">Scrub Only (/v1/privacy/scrub)</button>
-      <span id="proof-status" style="font-size:11px;color:var(--muted);"></span>
-    </div>
-    <div class="proof-cols">
-      <div class="proof-box">
-        <div class="proof-label">A. Inbound Raw Prompt (Local Only)</div>
-        <pre id="col-raw" style="margin:0;border:none;padding:0;">Ready.</pre>
-      </div>
-      <div class="proof-box">
-        <div class="proof-label">B. Scrubbed Payload Sent Upstream</div>
-        <pre id="col-scrub" style="margin:0;border:none;padding:0;color:#fbbf24;">Click a button above to run proof.</pre>
-      </div>
-      <div class="proof-box">
-        <div class="proof-label">C. Rehydrated Local Response</div>
-        <pre id="col-rehy" style="margin:0;border:none;padding:0;color:#34d399;">Rehydrated output appears here.</pre>
-      </div>
-    </div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="showTab('network', this)">Network &amp; Connect</button>
+    <button class="tab-btn" onclick="showTab('airlock', this)">Privacy Airlock</button>
+    <button class="tab-btn" onclick="showTab('audit', this)">Audit Chain</button>
+    <button class="tab-btn" onclick="showTab('metering', this)">Usage &amp; Licensing</button>
   </div>
 
-  <div class="card">
-    <h3>
-      <span>2. Tamper-Evident SHA-256 Audit Ledger (Zero-PII Digests)</span>
-      <span>
-        <button class="ok" onclick="verifyChain()">Verify Chain Integrity</button>
-        <button class="sec" onclick="exportAudit('csv')">Export CSV (Enterprise)</button>
-      </span>
-    </h3>
-    <div id="chain-report" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Loading audit ledger...</div>
-    <div style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr><th>Seq</th><th>UTC Time</th><th>Endpoint</th><th>Policy</th><th>Redacted</th><th>Categories</th><th>SHA-256 Entry Hash</th></tr>
-        </thead>
-        <tbody id="audit-tbody"></tbody>
-      </table>
+  <div id="tab-network" class="tab-panel active">
+    <div class="stats-grid">
+      <div class="stat-box"><div class="stat-lbl">Network Nodes</div><div class="stat-val" id="m-nodes">1</div></div>
+      <div class="stat-box"><div class="stat-lbl">Online Peers</div><div class="stat-val" id="m-peers">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">Pooled GPUs</div><div class="stat-val" id="m-gpus">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">Pooled VRAM</div><div class="stat-val" id="m-vram">0 GB</div></div>
+      <div class="stat-box"><div class="stat-lbl">Pooled CPU Cores</div><div class="stat-val" id="m-cores">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">Pooled RAM</div><div class="stat-val" id="m-ram">0 GB</div></div>
     </div>
-  </div>
 
-  <div class="grid-2">
+    <div class="grid-2">
+      <div class="card">
+        <h3>
+          <span>Connect to the Network (Self-Discovery)</span>
+          <button class="sec" onclick="refreshMesh()">Refresh Mesh</button>
+        </h3>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
+          Paste any peer node URL (Tailscale or LAN IP). Connecting swaps peer tables over 1-hop gossip so your network maps itself and routes scrubbed prompts automatically when local inference is unavailable.
+        </div>
+        <input id="seed-url" type="text" placeholder="http://192.168.1.50:8087  or  http://100.64.0.12:8087" />
+        <div class="row">
+          <button class="ok" onclick="connectPeer()">Connect to Peer</button>
+          <span id="connect-msg" style="font-size:11px;color:var(--muted);">Ready to pair.</span>
+        </div>
+        <div id="transport-badges" class="row"></div>
+      </div>
+
+      <div class="card">
+        <h3><span>This Node &amp; Hardware Substrate</span></h3>
+        <pre id="hw-out">Loading local identity &amp; hardware...</pre>
+      </div>
+    </div>
+
     <div class="card">
-      <h3><span>3. Drop-In SDK Quick-Connect</span></h3>
-      <pre id="sdk-box">from openai import OpenAI
+      <h3><span>Discovered Peer Roster</span></h3>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Node ID</th><th>Hostname</th><th>Advertised URL</th><th>GPUs</th><th>RAM (GB)</th><th>Status</th><th>Discovery</th></tr>
+          </thead>
+          <tbody id="peer-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 
-client = OpenAI(base_url="http://127.0.0.1:8087/v1", api_key="local")
-resp = client.chat.completions.create(
-    model="qwen2.5:7b",
-    messages=[{"role": "user", "content": "Email alice@acme.com"}],
-)
+  <div id="tab-airlock" class="tab-panel">
+    <div class="card">
+      <h3>
+        <span>Live Privacy Proof (Airlock &rarr; Model / Peer Failover &rarr; Local Rehydrate)</span>
+        <span id="cat-badges"></span>
+      </h3>
+      <textarea id="proof-in" rows="3">Draft onboarding memo for alice@acme.com, billing card 4111-1111-1111-1111, key sk-proj-demo1234567890abcdef, SSN 123-45-6789.</textarea>
+      <div class="row">
+        <label style="font-size:11px;color:var(--muted);">Policy:</label>
+        <select id="policy-sel" style="width:185px;">
+          <option value="standard">standard (Free Tier)</option>
+          <option value="hipaa">hipaa (Enterprise)</option>
+          <option value="pci">pci (Enterprise)</option>
+          <option value="strict">strict (Enterprise)</option>
+        </select>
+        <button onclick="runLiveProof()">Run End-to-End Privacy Proof</button>
+        <button class="sec" onclick="runScrubOnly()">Scrub Only (/v1/privacy/scrub)</button>
+        <span id="proof-status" style="font-size:11px;color:var(--muted);"></span>
+      </div>
+      <div class="proof-cols">
+        <div class="proof-box">
+          <div class="proof-label">A. Inbound Raw Prompt (Local Only)</div>
+          <pre id="col-raw" style="margin:0;border:none;padding:0;">Ready.</pre>
+        </div>
+        <div class="proof-box">
+          <div class="proof-label">B. Scrubbed Payload Sent Upstream / Peer</div>
+          <pre id="col-scrub" style="margin:0;border:none;padding:0;color:#fbbf24;">Click a button above to run proof.</pre>
+        </div>
+        <div class="proof-box">
+          <div class="proof-label">C. Rehydrated Local Response</div>
+          <pre id="col-rehy" style="margin:0;border:none;padding:0;color:#34d399;">Rehydrated output appears here.</pre>
+        </div>
+      </div>
+    </div>
 
-# Anthropic SDK:
-# Anthropic(base_url="http://127.0.0.1:8087", api_key="local")</pre>
+    <div class="card">
+      <h3><span>Drop-In OpenAI &amp; Anthropic SDK Pointing to This App</span></h3>
+      <pre id="sdk-box">Loading SDK snippet...</pre>
+    </div>
+  </div>
+
+  <div id="tab-audit" class="tab-panel">
+    <div class="card">
+      <h3>
+        <span>Tamper-Evident SHA-256 Audit Ledger (Zero-PII Digests)</span>
+        <span>
+          <button class="ok" onclick="verifyChain()">Verify Chain Integrity</button>
+          <button class="sec" onclick="exportAudit('csv')">Export CSV (Enterprise)</button>
+        </span>
+      </h3>
+      <div id="chain-report" style="font-size:11px;color:var(--muted);margin-bottom:8px;">Loading audit ledger...</div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Seq</th><th>UTC Time</th><th>Endpoint</th><th>Policy</th><th>Redacted</th><th>Categories</th><th>SHA-256 Entry Hash</th></tr>
+          </thead>
+          <tbody id="audit-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div id="tab-metering" class="tab-panel">
+    <div class="stats-grid">
+      <div class="stat-box"><div class="stat-lbl">Metered Requests</div><div class="stat-val" id="u-reqs">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">Estimated Tokens</div><div class="stat-val" id="u-tokens">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">PII / Secrets Scrubbed</div><div class="stat-val" id="u-scrub">0</div></div>
+      <div class="stat-box"><div class="stat-lbl">Gross Usage Value</div><div class="stat-val" id="u-gross">$0.00</div></div>
+      <div class="stat-box"><div class="stat-lbl">1% Platform Fee</div><div class="stat-val" id="u-fee">$0.00</div></div>
+      <div class="stat-box"><div class="stat-lbl">Receipt Integrity</div><div class="stat-val" id="u-valid">OK</div></div>
     </div>
     <div class="card">
       <h3>
-        <span>4. Auto-Discovered Hardware &amp; WAL State</span>
-        <button class="sec" onclick="loadHwAndWal()">Refresh</button>
+        <span>Signed Metering Receipts (HMAC-SHA256 Local Accounting Ledger)</span>
+        <button class="sec" onclick="refreshMetering()">Refresh Receipts</button>
       </h3>
-      <pre id="hw-out">Loading hardware snapshot...</pre>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+        Receipts are signed locally in SQLite WAL using HMAC-SHA256 at $0.0025 / 1K estimated tokens (1% platform fee schedule), ready for Stripe billing export or enterprise invoicing.
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Receipt ID</th><th>UTC Time</th><th>Route</th><th>Model</th><th>Served By</th><th>Tokens</th><th>Gross USD</th><th>HMAC Sig</th></tr>
+          </thead>
+          <tbody id="meter-tbody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 </div>
 
 <script>
+function showTab(tabId, btnEl) {
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + tabId).classList.add('active');
+  if (btnEl) btnEl.classList.add('active');
+}
+
+function populateSdkSnippet() {
+  const origin = window.location.origin;
+  document.getElementById('sdk-box').innerText =
+    'from openai import OpenAI\n\n' +
+    'client = OpenAI(base_url="' + origin + '/v1", api_key="local")\n' +
+    'resp = client.chat.completions.create(\n' +
+    '    model="qwen2.5:7b",\n' +
+    '    messages=[{"role": "user", "content": "Email alice@acme.com"}],\n' +
+    ')\n\n' +
+    '# Anthropic SDK:\n' +
+    '# Anthropic(base_url="' + origin + '", api_key="local")';
+}
+
+async function refreshMesh() {
+  const [net, wal] = await Promise.all([
+    fetch('/v1/mesh/peers').then(r => r.json()),
+    fetch('/v1/state/wal_status').then(r => r.json())
+  ]);
+  const s = net.summary || {};
+  const me = net.self || {};
+  document.getElementById('node-pill').innerText = 'Node: ' + (me.node_id || 'local');
+  document.getElementById('m-nodes').innerText = s.total_nodes || 1;
+  document.getElementById('m-peers').innerText = s.online_peers || 0;
+  document.getElementById('m-gpus').innerText = s.total_gpus || 0;
+  document.getElementById('m-vram').innerText = (s.total_vram_gb || 0) + ' GB';
+  document.getElementById('m-cores').innerText = s.total_cpu_cores || 0;
+  document.getElementById('m-ram').innerText = (s.total_ram_gb || 0) + ' GB';
+
+  const tList = ((me.transports || {}).transports || []);
+  document.getElementById('transport-badges').innerHTML = tList.map(t => (
+    '<span class="badge">' + t.name + ': ' + (t.available ? (t.ip || 'ready') : 'off') + '</span>'
+  )).join('');
+
+  document.getElementById('hw-out').innerText = JSON.stringify({
+    node_id: me.node_id,
+    advertised_url: me.advertised_url,
+    preferred_transport: (me.transports || {}).preferred_transport,
+    hardware: me.hardware,
+    wal_mode: wal.journal_mode
+  }, null, 2);
+
+  const peers = net.peers || [];
+  document.getElementById('peer-tbody').innerHTML = peers.length ? peers.map(p => {
+    const hw = p.hardware || {};
+    return '<tr>' +
+      '<td>' + p.node_id + '</td>' +
+      '<td>' + (p.hostname || '-') + '</td>' +
+      '<td>' + p.advertised_url + '</td>' +
+      '<td>' + (hw.gpu_count || 0) + '</td>' +
+      '<td>' + (hw.memory_total_gb || 0) + '</td>' +
+      '<td>' + (p.health || 'online') + '</td>' +
+      '<td>' + (p.via || 'direct') + '</td>' +
+      '</tr>';
+  }).join('') : '<tr><td colspan="7" style="color:var(--muted);">No remote peers paired yet. Enter any peer URL above to connect.</td></tr>';
+}
+
+async function connectPeer() {
+  const seedUrl = document.getElementById('seed-url').value.trim();
+  const msgEl = document.getElementById('connect-msg');
+  if (!seedUrl) {
+    msgEl.innerText = 'Enter a peer URL first.';
+    return;
+  }
+  msgEl.innerText = 'Connecting & exchanging peer table...';
+  const res = await fetch('/v1/mesh/connect', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({seed_url: seedUrl})
+  });
+  const body = await res.json();
+  if (!res.ok) {
+    msgEl.innerText = 'Failed: ' + (body.detail || res.status);
+    return;
+  }
+  msgEl.innerText = 'Connected to ' + (body.seed_node_id || seedUrl) + ' (+' + (body.gossiped_peers || 0) + ' gossiped peers)';
+  await refreshMesh();
+}
+
+async function refreshMetering() {
+  const m = await (await fetch('/v1/metering/summary')).json();
+  document.getElementById('u-reqs').innerText = m.total_requests || 0;
+  document.getElementById('u-tokens').innerText = m.total_tokens || 0;
+  document.getElementById('u-scrub').innerText = m.total_entities_scrubbed || 0;
+  document.getElementById('u-gross').innerText = '$' + Number(m.total_gross_usd || 0).toFixed(4);
+  document.getElementById('u-fee').innerText = '$' + Number(m.total_platform_fee_usd || 0).toFixed(4);
+  document.getElementById('u-valid').innerText = m.recent_receipts_valid ? 'VERIFIED' : 'INVALID';
+
+  const recs = m.recent_receipts || [];
+  document.getElementById('meter-tbody').innerHTML = recs.length ? recs.map(r => (
+    '<tr>' +
+    '<td>' + r.receipt_id + '</td>' +
+    '<td>' + String(r.timestamp || '').slice(0, 19).replace('T', ' ') + '</td>' +
+    '<td>' + r.route + '</td>' +
+    '<td>' + r.model + '</td>' +
+    '<td>' + r.served_by_node_id + '</td>' +
+    '<td>' + r.estimated_tokens + '</td>' +
+    '<td>$' + Number(r.gross_usd || 0).toFixed(5) + '</td>' +
+    '<td>' + String(r.signature || '').slice(0, 14) + '...</td>' +
+    '</tr>'
+  )).join('') : '<tr><td colspan="8" style="color:var(--muted);">No metered calls yet. Run a request in Privacy Airlock.</td></tr>';
+}
+
 async function refreshHeaderAndAudit() {
   const lic = await (await fetch('/v1/license/status')).json();
   const licEl = document.getElementById('lic-pill');
-  licEl.innerText = lic.licensed ? ('LICENSED: ' + lic.payload.org) : 'EVALUATION MODE (BSL-1.1)';
+  licEl.innerText = lic.licensed ? ('LICENSED: ' + lic.payload.org) : 'FREE TIER (BSL-1.1)';
   licEl.className = 'pill ' + (lic.licensed ? 'ok' : '');
 
   const wal = await (await fetch('/v1/state/wal_status')).json();
   document.getElementById('wal-pill').innerText = 'SQLite ' + (wal.journal_mode || 'WAL');
 
-  await verifyChain();
-  await loadAuditEvents();
+  await Promise.all([verifyChain(), loadAuditEvents(), refreshMesh(), refreshMetering()]);
 }
 
 async function verifyChain() {
@@ -732,7 +1079,7 @@ async function verifyChain() {
 }
 
 async function loadAuditEvents() {
-  const d = await (await fetch('/v1/audit/events?limit=10')).json();
+  const d = await (await fetch('/v1/audit/events?limit=12')).json();
   document.getElementById('stat-pill').innerText = (d.stats.total_entities_redacted || 0) + ' Redactions';
   const tb = document.getElementById('audit-tbody');
   tb.innerHTML = (d.events || []).map(ev => (
@@ -792,8 +1139,8 @@ async function runLiveProof() {
   }
   const pa = body.privacy_audit || {};
   document.getElementById('col-scrub').innerText = pa.scrubbed_preview || '(scrubbed)';
-  document.getElementById('col-rehy').innerText = ((body.choices || [])[0] || {}).message?.content || JSON.stringify(body);
-  document.getElementById('proof-status').innerText = 'Redacted ' + pa.entities_redacted + ' items | Audit #' + pa.audit_seq;
+  document.getElementById('col-rehy').innerText = (((body.choices || [])[0] || {}).message || {}).content || JSON.stringify(body);
+  document.getElementById('proof-status').innerText = 'Redacted ' + pa.entities_redacted + ' items | Node ' + (pa.served_by_node_id || 'local') + ' | Audit #' + pa.audit_seq;
   renderBadges(pa.categories);
   await refreshHeaderAndAudit();
 }
@@ -813,16 +1160,8 @@ async function exportAudit(fmt) {
   a.click();
 }
 
-async function loadHwAndWal() {
-  const [hw, wal] = await Promise.all([
-    fetch('/v1/telemetry/hardware').then(r => r.json()),
-    fetch('/v1/state/wal_status').then(r => r.json()),
-  ]);
-  document.getElementById('hw-out').innerText = JSON.stringify({hardware: hw, wal_state: wal}, null, 2);
-}
-
+populateSdkSnippet();
 refreshHeaderAndAudit();
-loadHwAndWal();
 </script>
 </body>
 </html>""")

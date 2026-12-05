@@ -15,6 +15,7 @@ from typing import List, Optional
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
+import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -22,7 +23,9 @@ sys.path.insert(0, str(ROOT))
 from loom_enterprise.cli import main as cli_main  # noqa: E402
 from loom_enterprise.demo import SAMPLE_PII_PROMPT, seed_demo_state  # noqa: E402
 from loom_enterprise.gateway.app import app  # noqa: E402
+from loom_enterprise.mesh import network as mesh_network  # noqa: E402
 from loom_enterprise.privacy.scrubber import RehydrationVault, TorqueScrubber  # noqa: E402
+from loom_enterprise.state.state_store import SQLiteWALStateStore  # noqa: E402
 
 
 def _mint_test_license(
@@ -271,3 +274,171 @@ def test_demo_seed_and_cli_audit_verify(tmp_path: Path, monkeypatch, capsys):
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
     assert out["valid"] is True
+
+
+def test_self_networking_mesh_join_and_gossip(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mesh_network, "detect_tailscale_ip", lambda timeout=1.5: None)
+    db_seed = tmp_path / "seed.db"
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(db_seed))
+    client = TestClient(app)
+
+    r_id = client.get("/v1/mesh/identity")
+    assert r_id.status_code == 200
+    seed_id = r_id.json()
+    assert seed_id["node_id"].startswith("node-")
+    assert seed_id["transports"]["preferred_transport"] in ("localhost", "lan_ipv4", "tailscale")
+
+    # Seed learns about a third peer via join
+    r_join_c = client.post(
+        "/v1/mesh/join",
+        json={
+            "node_id": "node-peer-c",
+            "hostname": "gpu-box-c",
+            "advertised_url": "http://10.0.0.13:8087",
+            "hardware": {"gpu_count": 2, "total_vram_mb": 24576, "cpu_cores": 16, "memory_total_gb": 64.0},
+        },
+    )
+    assert r_join_c.status_code == 200
+    assert r_join_c.json()["accepted"] is True
+
+    # Standalone node A connects to Seed over simulated HTTP transport
+    store_a = SQLiteWALStateStore(db_path=tmp_path / "node_a.db")
+    mgr_a = mesh_network.MeshNetworkManager(store=store_a, default_port=8091)
+
+    def _fake_post(url: str, json=None, headers=None, timeout=5.0):
+        path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+        resp = client.post(path, json=json, headers=headers or {})
+
+        class _Resp:
+            status_code = resp.status_code
+
+            def raise_for_status(self_inner):
+                if resp.status_code >= 400:
+                    raise httpx.HTTPStatusError("err", request=None, response=None)
+
+            def json(self_inner):
+                return resp.json()
+
+        return _Resp()
+
+    monkeypatch.setattr(mesh_network.httpx, "post", _fake_post)
+    conn = mgr_a.connect_to_seed("http://seed-node:8087", advertised_url="http://10.0.0.11:8091")
+    assert conn["connected"] is True
+    assert conn["gossiped_peers"] >= 1
+    peer_ids = {p["node_id"] for p in conn["network"]["peers"]}
+    assert seed_id["node_id"] in peer_ids
+    assert "node-peer-c" in peer_ids
+    assert conn["network"]["summary"]["total_gpus"] >= 2
+
+
+def test_mesh_peer_failover_routes_scrubbed_payload(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(mesh_network, "detect_tailscale_ip", lambda timeout=1.5: None)
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(tmp_path / "failover.db"))
+    monkeypatch.setenv("LOOM_UPSTREAM_URL", "http://127.0.0.1:1/unreachable")
+    client = TestClient(app)
+
+    r_join = client.post(
+        "/v1/mesh/join",
+        json={
+            "node_id": "node-gpu-peer",
+            "hostname": "rtx-peer",
+            "advertised_url": "http://peer-gpu:8087",
+            "hardware": {
+                "gpu_count": 1,
+                "total_vram_mb": 12288,
+                "cpu_cores": 8,
+                "memory_total_gb": 32.0,
+                "memory_available_gb": 24.0,
+            },
+        },
+    )
+    assert r_join.status_code == 200
+
+    captured = {}
+
+    def _mock_gateway_post(url: str, json=None, headers=None, timeout=15.0):
+        if "127.0.0.1:1" in url:
+            raise httpx.ConnectError("local upstream down")
+        captured["url"] = url
+        captured["json"] = json
+        captured["headers"] = headers or {}
+
+        scrubbed_prompt = json["messages"][0]["content"]
+
+        class _PeerResp:
+            status_code = 200
+
+            def raise_for_status(self_inner):
+                return None
+
+            def json(self_inner):
+                return {
+                    "id": "chatcmpl-peer-1",
+                    "object": "chat.completion",
+                    "model": json["model"],
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": f"Peer verified: {scrubbed_prompt}"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+
+        return _PeerResp()
+
+    from loom_enterprise.gateway import app as gw_module
+
+    monkeypatch.setattr(gw_module.httpx, "post", _mock_gateway_post)
+
+    r = client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "qwen2.5:7b",
+            "messages": [{"role": "user", "content": "Contact alice@acme.com with SSN 123-45-6789"}],
+        },
+    )
+    assert r.status_code == 200
+    body = r.json()
+
+    # Remote peer must receive ONLY scrubbed tokens + loop guard header
+    assert captured["url"] == "http://peer-gpu:8087/v1/chat/completions"
+    assert captured["headers"].get("X-Loom-Mesh-Hop") == "1"
+    outbound_text = captured["json"]["messages"][0]["content"]
+    assert "alice@acme.com" not in outbound_text
+    assert "123-45-6789" not in outbound_text
+    assert "<<SEC_" in outbound_text
+
+    # Caller receives rehydrated output and metering receipt
+    reply_text = body["choices"][0]["message"]["content"]
+    assert "alice@acme.com" in reply_text
+    assert "123-45-6789" in reply_text
+    assert body["privacy_audit"]["served_by_node_id"] == "node-gpu-peer"
+    assert body["privacy_audit"]["upstream_online"] is True
+    assert body["usage_receipt"]["estimated_tokens"] >= 1
+
+    meter = client.get("/v1/metering/summary").json()
+    assert meter["total_requests"] >= 1
+    assert meter["recent_receipts_valid"] is True
+    assert meter["total_entities_scrubbed"] >= 2
+
+
+def test_app_launcher_and_cockpit_tabs(tmp_path: Path, monkeypatch, capsys):
+    monkeypatch.setattr(mesh_network, "detect_tailscale_ip", lambda timeout=1.5: None)
+    app_db = tmp_path / "app_launch.db"
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(app_db))
+
+    rc = cli_main(["app", "--seed-only"])
+    assert rc == 0
+    boot = json.loads(capsys.readouterr().out)
+    assert boot["app_ready"] is True
+    assert boot["node_id"].startswith("node-")
+
+    client = TestClient(app)
+    html = client.get("/").text
+    assert "Network &amp; Connect" in html
+    assert "Privacy Airlock" in html
+    assert "Audit Chain" in html
+    assert "Usage &amp; Licensing" in html
+    assert "/v1/mesh/connect" in html
+    assert "/v1/metering/summary" in html

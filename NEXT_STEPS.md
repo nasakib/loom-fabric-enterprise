@@ -7,8 +7,8 @@
 
 ## Status
 
-- **Phase:** commercial v1.1.0, self-contained, investor/buyer ready
-- **Health:** standalone Python package (`pyproject.toml` + `loom-enterprise` CLI), CI workflow, tamper-evident SHA-256 audit chain, Luhn/secret/policy engine, OpenAI + Anthropic drop-in proxy, self-contained pytest suite.
+- **Phase:** commercial v1.2.0, downloadable self-networking app + business/financial plan complete
+- **Health:** standalone Python package (`pyproject.toml` + `loom-enterprise` / `loom-app` CLI + `install.ps1` / `install.sh`), self-networking peer mesh + scrubbed peer failover, local HMAC-SHA256 usage metering ledger, 4-tab Network App UI, tamper-evident SHA-256 audit chain, Luhn/secret/policy engine, OpenAI + Anthropic drop-in proxy, self-contained pytest suite.
 - **Blocking:** design-partner interviews and recorded 3-minute screen-capture video.
 
 ## Do next (in order)
@@ -41,6 +41,7 @@
 ## Change log
 | Date | Change |
 | :--- | :--- |
+| 2026-12-05 | Packaged v1.2.0 downloadable self-networking app (`loom_enterprise/mesh/` discovery/gossip/failover + `UsageMeteringLedger`, `app_launcher.py`, `install.ps1`, `install.sh`, 4-tab UI) and authored `BUSINESS_PLAN.md` + `FINANCIAL_PLAN.md` |
 | 2026-12-05 | Added tamper-evident SHA-256 audit chain (`audit/ledger.py`), compliance policy engine + Luhn/PEM/JWT/API-key detection, Anthropic `/v1/messages` proxy, upgraded Executive Cockpit, `loom-enterprise` CLI, CI workflow, `PRICING.md`, and `THREAT_MODEL.md` |
 | 2026-12-05 | Decoupled `loom_enterprise.privacy` from `loom.*`, made `tests/test_enterprise_suite.py` self-contained, and added `python -m loom_enterprise.demo` + `Dockerfile` + `docker-compose.yml` |
 | 2026-11-30 | Created; identified the cross-repo test dependency as the top blocker |
