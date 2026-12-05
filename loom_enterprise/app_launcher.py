@@ -89,6 +89,22 @@ def open_app_window(url: str) -> str:
     return "default-browser"
 
 
+def _local_base_url(host: str, port: int) -> str:
+    local_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    return f"http://{local_host}:{port}"
+
+
+def _is_server_running(host: str, port: int) -> bool:
+    """Return True if Loom Fabric Enterprise is already listening locally on port."""
+    base_url = _local_base_url(host, port)
+    try:
+        with httpx.Client(trust_env=False, timeout=0.6) as client:
+            r = client.get(f"{base_url}/health")
+            return r.status_code == 200 and r.json().get("service") == "Loom Fabric Enterprise"
+    except Exception:
+        return False
+
+
 def _startup_worker(
     host: str,
     port: int,
@@ -96,26 +112,26 @@ def _startup_worker(
     open_window: bool,
 ) -> None:
     """Wait for local server readiness, optionally connect to a seed node, and open UI."""
-    local_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    base_url = f"http://{local_host}:{port}"
+    base_url = _local_base_url(host, port)
 
-    for _ in range(40):
-        try:
-            r = httpx.get(f"{base_url}/health", timeout=0.5)
-            if r.status_code == 200:
-                break
-        except Exception:
-            time.sleep(0.25)
+    with httpx.Client(trust_env=False, timeout=2.0) as client:
+        for _ in range(40):
+            try:
+                r = client.get(f"{base_url}/health", timeout=0.5)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                time.sleep(0.25)
 
-    if join_url:
-        try:
-            httpx.post(
-                f"{base_url}/v1/mesh/connect",
-                json={"seed_url": join_url, "advertised_url": detect_advertised_url(port=port)},
-                timeout=5.0,
-            )
-        except Exception as exc:
-            print(f"[loom-app] Warning: initial seed join to {join_url} failed: {exc}")
+        if join_url:
+            try:
+                client.post(
+                    f"{base_url}/v1/mesh/connect",
+                    json={"seed_url": join_url, "advertised_url": detect_advertised_url(port=port)},
+                    timeout=5.0,
+                )
+            except Exception as exc:
+                print(f"[loom-app] Warning: initial seed join to {join_url} failed: {exc}")
 
     if open_window:
         mode = open_app_window(base_url)
@@ -134,6 +150,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     info = seed_app_state(port=args.port)
     print(json.dumps({"app_ready": True, **info}, indent=2))
     if args.seed_only:
+        return 0
+
+    if _is_server_running(args.host, args.port):
+        base_url = _local_base_url(args.host, args.port)
+        if args.join.strip():
+            try:
+                with httpx.Client(trust_env=False, timeout=5.0) as client:
+                    client.post(
+                        f"{base_url}/v1/mesh/connect",
+                        json={
+                            "seed_url": args.join.strip(),
+                            "advertised_url": detect_advertised_url(port=args.port),
+                        },
+                    )
+            except Exception as exc:
+                print(f"[loom-app] Warning: seed join failed: {exc}")
+        if not args.no_window:
+            mode = open_app_window(base_url)
+            print(f"[loom-app] Reusing running instance; launched UI via {mode} -> {base_url}")
         return 0
 
     threading.Thread(
