@@ -442,3 +442,199 @@ def test_app_launcher_and_cockpit_tabs(tmp_path: Path, monkeypatch, capsys):
     assert "Usage &amp; Licensing" in html
     assert "/v1/mesh/connect" in html
     assert "/v1/metering/summary" in html
+    assert "/v1/mesh/discover" in html
+    assert "/v1/mesh/autopilot" in html
+
+
+def test_mesh_auto_discovery_tailscale_and_udp(tmp_path: Path, monkeypatch):
+    from loom_enterprise.mesh import discovery as mesh_discovery
+
+    monkeypatch.setattr(mesh_network, "detect_tailscale_ip", lambda timeout=1.5: None)
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(tmp_path / "disc.db"))
+    monkeypatch.setenv("LOOM_ENTERPRISE_PORT", "8088")
+
+    client = TestClient(app)
+
+    # Status + toggle endpoints
+    st0 = client.get("/v1/mesh/discovery").json()
+    assert "enabled" in st0
+    assert client.post("/v1/mesh/discovery/toggle", json={"enabled": False}).json()["enabled"] is False
+    assert client.post("/v1/mesh/discovery/toggle", json={"enabled": True}).json()["enabled"] is True
+
+    # Mock Tailscale peer IP probe & peer /v1/mesh/identity + /v1/mesh/join handshake
+    monkeypatch.setattr(mesh_discovery, "discover_tailscale_peer_ips", lambda timeout=1.5: ["100.74.98.21"])
+    monkeypatch.setattr(mesh_discovery.MeshAutoDiscovery, "broadcast_beacon", lambda self: 1)
+
+    peer_identity = {
+        "node_id": "node-ts-auto-1",
+        "hostname": "WIN-TS-AUTO",
+        "advertised_url": "http://100.74.98.21:8088",
+        "hardware": {"gpu_count": 1, "total_vram_mb": 8192, "cpu_cores": 16, "memory_total_gb": 32.0},
+        "workload": {"gaming_active": False, "max_gpu_util_pct": 0.0, "reason": "local_idle"},
+    }
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str):
+            if url == "http://100.74.98.21:8088/v1/mesh/identity":
+                return type("_R", (), {"status_code": 200, "json": lambda s: peer_identity})()
+            return type("_R", (), {"status_code": 404, "json": lambda s: {}})()
+
+    monkeypatch.setattr(mesh_discovery.httpx, "Client", _FakeClient)
+
+    def _fake_join_post(url: str, json=None, timeout=5.0):
+        return type(
+            "_R",
+            (),
+            {
+                "status_code": 200,
+                "raise_for_status": lambda s: None,
+                "json": lambda s: {"accepted": True, "seed": peer_identity, "peers": []},
+            },
+        )()
+
+    monkeypatch.setattr(mesh_network.httpx, "post", _fake_join_post)
+
+    r_disc = client.post("/v1/mesh/discover")
+    assert r_disc.status_code == 200
+    body = r_disc.json()
+    assert "node-ts-auto-1" in body["discovery"]["last_discovered_nodes"]
+    peers = body["network"]["peers"]
+    assert any(p["node_id"] == "node-ts-auto-1" and p["via"] == "auto:tailscale" for p in peers)
+
+    # Test UDP beacon handler: ignores self, accepts remote peer with via="auto:udp_lan"
+    from loom_enterprise.gateway import app as gw_module
+
+    self_id = client.get("/v1/mesh/identity").json()["node_id"]
+    assert gw_module._auto_discovery._handle_beacon_packet(
+        {"magic": mesh_discovery.BEACON_MAGIC, "node_id": self_id, "port": 8088},
+        "192.168.1.10",
+    ) is None
+
+    udp_peer = dict(peer_identity, node_id="node-udp-auto-2", advertised_url="http://192.168.1.99:8088")
+    monkeypatch.setattr(
+        mesh_network.httpx,
+        "post",
+        lambda url, json=None, timeout=5.0: type(
+            "_R",
+            (),
+            {
+                "status_code": 200,
+                "raise_for_status": lambda s: None,
+                "json": lambda s: {"accepted": True, "seed": udp_peer, "peers": []},
+            },
+        )(),
+    )
+    discovered_id = gw_module._auto_discovery._handle_beacon_packet(
+        {"magic": mesh_discovery.BEACON_MAGIC, "node_id": "node-udp-auto-2", "port": 8088, "advertised_url": "http://192.168.1.99:8088"},
+        "192.168.1.99",
+    )
+    assert discovered_id == "node-udp-auto-2"
+    all_peers = client.get("/v1/mesh/peers").json()["peers"]
+    assert any(p["node_id"] == "node-udp-auto-2" and p["via"] == "auto:udp_lan" for p in all_peers)
+
+
+def test_game_mode_autopilot_offloads_before_touching_local_gpu(tmp_path: Path, monkeypatch):
+    from loom_enterprise.gateway import app as gw_module
+    from loom_enterprise.mesh import workload as mesh_workload
+
+    monkeypatch.setattr(mesh_network, "detect_tailscale_ip", lambda timeout=1.5: None)
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(tmp_path / "autopilot.db"))
+    monkeypatch.setenv("LOOM_UPSTREAM_URL", "http://127.0.0.1:11434/v1/chat/completions")
+    client = TestClient(app)
+
+    # Register a higher-VRAM peer currently gaming AND a slightly smaller idle peer
+    client.post(
+        "/v1/mesh/join",
+        json={
+            "node_id": "node-busy-gamer",
+            "hostname": "GAMER-RIG",
+            "advertised_url": "http://gamer-rig:8088",
+            "hardware": {
+                "gpu_count": 1,
+                "total_vram_mb": 24576,
+                "cpu_cores": 16,
+                "memory_total_gb": 64.0,
+                "memory_available_gb": 48.0,
+                "gpus": [{"total_mb": 24576, "used_mb": 20000, "util_pct": 95.0}],
+            },
+            "workload": {"gaming_active": True, "gpu_busy": True, "reason": "active_game:eldenring.exe"},
+        },
+    )
+    client.post(
+        "/v1/mesh/join",
+        json={
+            "node_id": "node-idle-helper",
+            "hostname": "IDLE-BOX",
+            "advertised_url": "http://idle-box:8088",
+            "hardware": {
+                "gpu_count": 1,
+                "total_vram_mb": 12288,
+                "cpu_cores": 16,
+                "memory_total_gb": 32.0,
+                "memory_available_gb": 24.0,
+                "gpus": [{"total_mb": 12288, "used_mb": 512, "util_pct": 2.0}],
+            },
+            "workload": {"gaming_active": False, "gpu_busy": False, "reason": "local_idle"},
+        },
+    )
+
+    # 1. Idle peer wins selection even against higher-VRAM gaming peer
+    ap_state = client.get("/v1/mesh/autopilot").json()
+    assert ap_state["config"]["mode"] == "auto"
+
+    calls = []
+
+    def _mock_post(url: str, json=None, headers=None, timeout=15.0):
+        calls.append({"url": url, "json": json, "headers": headers or {}})
+        scrubbed_prompt = json["messages"][0]["content"]
+        return type(
+            "_R",
+            (),
+            {
+                "status_code": 200,
+                "raise_for_status": lambda s: None,
+                "json": lambda s: {
+                    "id": "chatcmpl-auto-peer",
+                    "object": "chat.completion",
+                    "model": json["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": f"OK: {scrubbed_prompt}"}, "finish_reason": "stop"}],
+                },
+            },
+        )()
+
+    monkeypatch.setattr(gw_module.httpx, "post", _mock_post)
+
+    # 2. Simulate active game locally -> mode="auto" offloads directly to IDLE-BOX without calling local 11434!
+    monkeypatch.setattr(mesh_workload, "detect_active_games", lambda extra_processes=None: ["cyberpunk2077.exe"])
+    r_game = client.post(
+        "/v1/chat/completions",
+        json={"model": "qwen2.5:7b", "messages": [{"role": "user", "content": "Help bob@acme.com optimize build"}]},
+    )
+    assert r_game.status_code == 200
+    assert r_game.headers["X-Loom-Served-By"] == "IDLE-BOX"
+    assert r_game.headers["X-Loom-Route-Reason"] == "active_game:cyberpunk2077.exe"
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://idle-box:8088/v1/chat/completions"
+    assert "bob@acme.com" not in calls[0]["json"]["messages"][0]["content"]
+    assert "bob@acme.com" in r_game.json()["choices"][0]["message"]["content"]
+
+    # 3. Even when local GPU becomes completely idle, mode="game_protect" proactively offloads to IDLE-BOX!
+    calls.clear()
+    monkeypatch.setattr(mesh_workload, "detect_active_games", lambda extra_processes=None: [])
+    assert client.post("/v1/mesh/autopilot", json={"mode": "game_protect"}).json()["config"]["mode"] == "game_protect"
+    r_gp = client.post(
+        "/v1/chat/completions",
+        json={"model": "qwen2.5:7b", "messages": [{"role": "user", "content": "Hello peer"}]},
+    )
+    assert r_gp.status_code == 200
+    assert r_gp.headers["X-Loom-Route-Reason"] == "game_protect_mode"
+    assert calls[0]["url"] == "http://idle-box:8088/v1/chat/completions"

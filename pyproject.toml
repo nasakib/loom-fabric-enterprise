@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loom-fabric-enterprise"
-version = "1.2.0"
-description = "Downloadable Self-Networking AI Privacy App, Mesh Routing, Tamper-Evident Audit Ledger & Hardware Telemetry"
+version = "1.3.0"
+description = "Zero-Config AI App with Game-Aware Autopilot Compute, Mesh Auto-Discovery & Privacy Airlock"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

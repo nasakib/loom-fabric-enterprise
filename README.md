@@ -1,7 +1,8 @@
 # Loom Fabric Enterprise
 
-**Downloadable Self-Networking AI Privacy App • Peer Mesh Failover • Tamper-Evident Audit Ledger • Usage Metering.**
+**Zero-Config AI App for Gamers & Pro Teams — Game-Aware Autopilot Compute • LAN & Tailscale Auto-Discovery • Privacy Airlock • Usage Metering.**
 
+- **Invisible Compute & Game Protection:** Launch the app on any PCs in your house or tailnet. Nodes automatically find each other over LAN UDP broadcast and Tailscale, sense active games or heavy GPU/VRAM load (`detect_local_workload`), and silently offload AI requests to an idle peer without lowering your FPS — no manual server picking needed.
 - **License**: Free for personal, academic, and single-node evaluation (`BSL-1.1`). Paid Ed25519 `.lic` key required for business, production, multi-node, or OEM use ([LICENSE](LICENSE), [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
 - **Business & Commercial Docs**: [BUSINESS_PLAN.md](BUSINESS_PLAN.md) · [FINANCIAL_PLAN.md](FINANCIAL_PLAN.md) · [PRICING.md](PRICING.md) · [THREAT_MODEL.md](THREAT_MODEL.md) · [BUYER_AND_INVESTOR_PACKET.md](BUYER_AND_INVESTOR_PACKET.md) · [INVESTOR_OVERVIEW.md](INVESTOR_OVERVIEW.md).
 
@@ -52,6 +53,8 @@ pytest tests/test_enterprise_suite.py -v
 - `POST /v1/messages` — Anthropic Messages API drop-in privacy proxy.
 - `POST /v1/privacy/scrub` — In-flight PII & credential redaction with `standard`, `hipaa`, `pci`, `strict` policy packs.
 - `GET /v1/mesh/identity`, `GET /v1/mesh/peers`, `POST /v1/mesh/join`, `POST /v1/mesh/gossip`, `POST /v1/mesh/connect` — Self-networking peer discovery & capacity aggregation.
+- `GET /v1/mesh/discovery`, `POST /v1/mesh/discover`, `POST /v1/mesh/discovery/toggle` — Zero-click UDP LAN beacon + Tailscale auto-discovery status, manual scan trigger, and toggle.
+- `GET /v1/mesh/autopilot`, `POST /v1/mesh/autopilot` — Game-aware workload detection and `auto` / `game_protect` / `local_first` routing mode control.
 - `GET /v1/metering/summary` — Signed HMAC-SHA256 local usage receipts ready for billing integration.
 - `GET /v1/audit/events`, `GET /v1/audit/verify`, `GET /v1/audit/export` — Tamper-evident SHA-256 hash-chained audit ledger (`export` gated by `enterprise_compliance`).
 - `GET /v1/policy/profiles`, `GET /v1/telemetry/hardware`, `GET /v1/state/wal_status`, `GET /v1/license/status`, `GET /v1/metrics` — Policy, hardware telemetry, WAL state, offline Ed25519 license check, and OpenMetrics.

@@ -14,6 +14,7 @@ Production FastAPI gateway providing:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import time
@@ -28,8 +29,10 @@ from pydantic import BaseModel, Field
 
 from loom_enterprise.audit.ledger import TamperEvidentAuditLedger
 from loom_enterprise.licensing.license_gate import LicenseError, verify_license_file
+from loom_enterprise.mesh.discovery import MeshAutoDiscovery
 from loom_enterprise.mesh.metering import UsageMeteringLedger
 from loom_enterprise.mesh.network import MeshNetworkManager
+from loom_enterprise.mesh.workload import AutopilotComputeRouter, detect_local_workload
 from loom_enterprise.policy.engine import (
     PolicyContext,
     PolicyLicenseRequiredError,
@@ -40,16 +43,11 @@ from loom_enterprise.privacy.scrubber import RehydrationVault, TorqueScrubber
 from loom_enterprise.state.state_store import SQLiteWALStateStore
 from loom_enterprise.telemetry.hardware import get_hardware_snapshot
 
-app = FastAPI(
-    title="Loom Fabric Enterprise",
-    version="1.2.0",
-    description="Downloadable Self-Networking AI Privacy App, Mesh Routing, Tamper-Evident Audit Ledger & Hardware Telemetry",
-)
-
 _store_cache: Dict[str, SQLiteWALStateStore] = {}
 _ledger_cache: Dict[str, TamperEvidentAuditLedger] = {}
 _mesh_cache: Dict[str, MeshNetworkManager] = {}
 _metering_cache: Dict[str, UsageMeteringLedger] = {}
+_autopilot_cache: Dict[str, AutopilotComputeRouter] = {}
 
 
 def _resolve_db_path() -> Path:
@@ -97,6 +95,36 @@ def _get_metering_ledger() -> UsageMeteringLedger:
         meter = UsageMeteringLedger(store=_get_state_store())
         _metering_cache[key] = meter
     return meter
+
+
+def _get_autopilot_router() -> AutopilotComputeRouter:
+    db_path = _resolve_db_path()
+    key = str(db_path.resolve()) if db_path.exists() else str(db_path)
+    router = _autopilot_cache.get(key)
+    if router is None:
+        router = AutopilotComputeRouter(store=_get_state_store())
+        _autopilot_cache[key] = router
+    return router
+
+
+_auto_discovery = MeshAutoDiscovery(manager_fn=_get_mesh_manager)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _auto_discovery.start()
+    try:
+        yield
+    finally:
+        _auto_discovery.stop()
+
+
+app = FastAPI(
+    title="Loom Fabric Enterprise",
+    version="1.3.0",
+    description="Downloadable Self-Networking AI App with Game-Aware Autopilot Compute, Auto-Discovery & Privacy Airlock",
+    lifespan=_lifespan,
+)
 
 
 def _resolve_policy_or_http_error(profile_name: Optional[str], license_path: Optional[str]) -> PolicyContext:
@@ -176,6 +204,15 @@ class MeshConnectRequest(BaseModel):
     advertised_url: Optional[str] = None
 
 
+class DiscoveryToggleRequest(BaseModel):
+    enabled: bool
+
+
+class AutopilotUpdateRequest(BaseModel):
+    mode: Optional[str] = None
+    custom_game_processes: Optional[List[str]] = None
+
+
 def _scrub_content_value(content: Any, scrubber: TorqueScrubber) -> Tuple[Any, int, Dict[str, int]]:
     """Scrubs string or Anthropic/OpenAI structured content-block lists."""
     if isinstance(content, str):
@@ -204,7 +241,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ONLINE",
         "service": "Loom Fabric Enterprise",
-        "version": "1.2.0",
+        "version": "1.3.0",
         "timestamp": time.time(),
     }
 
@@ -310,11 +347,18 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
 
         upstream_online = False
         mesh_mgr = _get_mesh_manager()
-        local_node_id = mesh_mgr.get_identity()["node_id"]
+        self_id = mesh_mgr.get_identity()
+        local_node_id = self_id["node_id"]
+        local_hostname = self_id["hostname"]
         served_by_node_id = local_node_id
+        served_by_hostname = local_hostname
         routed_host = _extract_host(upstream_url)
 
-        try:
+        is_hop = request.headers.get("X-Loom-Mesh-Hop") == "1"
+        route = _get_autopilot_router().decide_route(mesh_mgr, is_hop=is_hop)
+        route_reason = str(route["reason"])
+
+        def _call_local_upstream() -> Dict[str, Any]:
             r = httpx.post(
                 upstream_url,
                 json={
@@ -327,69 +371,95 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
                 timeout=30.0,
             )
             r.raise_for_status()
-            data = r.json()
-            for choice in data.get("choices", []):
+            payload = r.json()
+            for choice in payload.get("choices", []):
                 msg = choice.get("message", {})
                 if isinstance(msg.get("content"), str):
                     msg["content"] = scrubber.rehydrate(msg["content"], vault_map)
-            upstream_online = True
-        except Exception as exc:
-            peer_handled = False
-            if request.headers.get("X-Loom-Mesh-Hop") != "1":
-                best_peer = mesh_mgr.select_best_peer()
-                if best_peer:
-                    peer_url = str(best_peer["advertised_url"]).rstrip("/")
-                    try:
-                        pr = httpx.post(
-                            f"{peer_url}/v1/chat/completions",
-                            json={
-                                "model": req.model,
-                                "messages": scrubbed_messages,
-                                "temperature": req.temperature,
-                                "policy": "standard",
-                            },
-                            headers={
-                                "Content-Type": "application/json",
-                                "X-Loom-Mesh-Hop": "1",
-                            },
-                            timeout=15.0,
-                        )
-                        pr.raise_for_status()
-                        data = pr.json()
-                        for choice in data.get("choices", []):
-                            msg = choice.get("message", {})
-                            if isinstance(msg.get("content"), str):
-                                msg["content"] = scrubber.rehydrate(msg["content"], vault_map)
-                        upstream_online = True
-                        peer_handled = True
-                        served_by_node_id = str(best_peer["node_id"])
-                        routed_host = f"mesh-peer:{served_by_node_id}"
-                        mesh_mgr.mark_peer_health(served_by_node_id, "online")
-                    except Exception:
-                        mesh_mgr.mark_peer_health(str(best_peer["node_id"]), "degraded")
+            return payload
 
-            if not peer_handled:
-                last_scrubbed = scrubbed_messages[-1]["content"] if scrubbed_messages else ""
-                if not isinstance(last_scrubbed, str):
-                    last_scrubbed = str(last_scrubbed)
-                data = {
-                    "id": f"chatcmpl-offline-{int(time.time())}",
-                    "object": "chat.completion",
-                    "model": req.model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": scrubber.rehydrate(
-                                    f"[Upstream unavailable: {exc}] Scrubbed payload verified: {last_scrubbed}",
-                                    vault_map,
-                                ),
-                            },
-                            "finish_reason": "stop",
-                        }
-                    ],
-                }
+        def _call_peer_node(peer: Dict[str, Any]) -> Optional[Tuple[Dict[str, Any], str, str]]:
+            peer_url = str(peer.get("advertised_url") or "").rstrip("/")
+            peer_id = str(peer.get("node_id") or "")
+            peer_host = str(peer.get("hostname") or peer_id)
+            if not peer_url or not peer_id:
+                return None
+            try:
+                pr = httpx.post(
+                    f"{peer_url}/v1/chat/completions",
+                    json={
+                        "model": req.model,
+                        "messages": scrubbed_messages,
+                        "temperature": req.temperature,
+                        "policy": "standard",
+                    },
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-Loom-Mesh-Hop": "1",
+                    },
+                    timeout=15.0,
+                )
+                pr.raise_for_status()
+                payload = pr.json()
+                for choice in payload.get("choices", []):
+                    msg = choice.get("message", {})
+                    if isinstance(msg.get("content"), str):
+                        msg["content"] = scrubber.rehydrate(msg["content"], vault_map)
+                mesh_mgr.mark_peer_health(peer_id, "online")
+                return payload, peer_id, peer_host
+            except Exception:
+                mesh_mgr.mark_peer_health(peer_id, "degraded")
+                return None
+
+        last_err: Optional[Exception] = None
+        if route["target"] == "peer" and route["peer"] is not None:
+            peer_res = _call_peer_node(route["peer"])
+            if peer_res is not None:
+                data, served_by_node_id, served_by_hostname = peer_res
+                routed_host = f"mesh-peer:{served_by_node_id}"
+                upstream_online = True
+            else:
+                try:
+                    data = _call_local_upstream()
+                    upstream_online = True
+                    route_reason = f"{route_reason}_peer_fallback_local"
+                except Exception as exc:
+                    last_err = exc
+        else:
+            try:
+                data = _call_local_upstream()
+                upstream_online = True
+            except Exception as exc:
+                last_err = exc
+                peer_res = _call_peer_node(mesh_mgr.select_best_peer()) if (not is_hop and mesh_mgr.select_best_peer()) else None
+                if peer_res is not None:
+                    data, served_by_node_id, served_by_hostname = peer_res
+                    routed_host = f"mesh-peer:{served_by_node_id}"
+                    route_reason = "local_unavailable_failover"
+                    upstream_online = True
+
+        if not upstream_online:
+            last_scrubbed = scrubbed_messages[-1]["content"] if scrubbed_messages else ""
+            if not isinstance(last_scrubbed, str):
+                last_scrubbed = str(last_scrubbed)
+            data = {
+                "id": f"chatcmpl-offline-{int(time.time())}",
+                "object": "chat.completion",
+                "model": req.model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": scrubber.rehydrate(
+                                f"[Upstream unavailable: {last_err}] Scrubbed payload verified: {last_scrubbed}",
+                                vault_map,
+                            ),
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
         audit_event = _get_audit_ledger().record(
@@ -426,6 +496,8 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
             "rehydrated": True,
             "upstream_online": upstream_online,
             "served_by_node_id": served_by_node_id,
+            "served_by_hostname": served_by_hostname,
+            "routing_reason": route_reason,
             "scrubbed_preview": scrub_joined[:240],
             "audit_seq": audit_event["seq"],
             "audit_hash": audit_event["entry_hash"],
@@ -437,6 +509,8 @@ def chat_completions(req: ChatCompletionRequest, request: Request, response: Res
             "platform_fee_usd": usage_receipt["platform_fee_usd"],
         }
         _apply_audit_headers(response, redacted_total, audit_event)
+        response.headers["X-Loom-Served-By"] = served_by_hostname
+        response.headers["X-Loom-Route-Reason"] = route_reason
         return data
     finally:
         vault.clear()
@@ -662,6 +736,7 @@ def state_read(namespace: str) -> Dict[str, Any]:
         "mesh_identity",
         "mesh_peers",
         "mesh_metering",
+        "mesh_autopilot",
     }
     if namespace not in allowed:
         raise HTTPException(status_code=404, detail=f"Unknown namespace: {namespace}")
@@ -699,6 +774,49 @@ def mesh_connect(req: MeshConnectRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"Unable to reach seed peer: {exc}") from exc
+
+
+@app.get("/v1/mesh/discovery")
+def mesh_discovery_status() -> Dict[str, Any]:
+    return _auto_discovery.get_status()
+
+
+@app.post("/v1/mesh/discover")
+def mesh_discover_now() -> Dict[str, Any]:
+    discovery = _auto_discovery.scan_once()
+    return {"discovery": discovery, "network": _get_mesh_manager().get_network_summary()}
+
+
+@app.post("/v1/mesh/discovery/toggle")
+def mesh_discovery_toggle(req: DiscoveryToggleRequest) -> Dict[str, Any]:
+    return _auto_discovery.set_enabled(req.enabled)
+
+
+@app.get("/v1/mesh/autopilot")
+def mesh_autopilot_status() -> Dict[str, Any]:
+    router = _get_autopilot_router()
+    cfg = router.get_config()
+    decision = router.decide_route(_get_mesh_manager(), is_hop=False)
+    return {
+        "config": cfg,
+        "workload": decision["workload"],
+        "decision": {
+            "target": decision["target"],
+            "reason": decision["reason"],
+            "selected_peer": (decision["peer"] or {}).get("hostname") if decision["peer"] else None,
+            "selected_peer_id": (decision["peer"] or {}).get("node_id") if decision["peer"] else None,
+        },
+    }
+
+
+@app.post("/v1/mesh/autopilot")
+def mesh_autopilot_update(req: AutopilotUpdateRequest) -> Dict[str, Any]:
+    router = _get_autopilot_router()
+    try:
+        router.set_config(mode=req.mode, custom_game_processes=req.custom_game_processes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return mesh_autopilot_status()
 
 
 @app.get("/v1/metering/summary")
@@ -786,10 +904,12 @@ def executive_cockpit() -> HTMLResponse:
   <div class="hdr">
     <div>
       <div class="title">Loom Fabric Enterprise — Network App</div>
-      <div class="sub">Self-Networking Privacy Mesh • Automatic Peer Failover • Tamper-Evident Audit • Usage Metering</div>
+      <div class="sub">Zero-Config Mesh • Game-Aware Autopilot Offload • Privacy Airlock • Usage Metering</div>
     </div>
     <div class="pills">
       <div class="pill" id="node-pill">Node: resolving...</div>
+      <div class="pill" id="mode-pill">AUTOPILOT: CHECKING</div>
+      <div class="pill" id="disc-pill">AUTO-DISCOVERY: CHECKING</div>
       <div class="pill" id="lic-pill">Checking License...</div>
       <div class="pill" id="chain-pill">Checking Audit Chain...</div>
       <div class="pill" id="stat-pill">0 Redactions</div>
@@ -814,19 +934,43 @@ def executive_cockpit() -> HTMLResponse:
       <div class="stat-box"><div class="stat-lbl">Pooled RAM</div><div class="stat-val" id="m-ram">0 GB</div></div>
     </div>
 
+    <div class="card">
+      <h3>
+        <span>Invisible Compute &amp; Game-Aware Autopilot</span>
+        <span id="autopilot-status-line" style="font-size:11px;color:var(--muted);text-transform:none;">Checking local GPU / game load...</span>
+      </h3>
+      <div style="font-size:12px;color:var(--muted);margin-bottom:10px;">
+        Run any game and use LLMs without thinking about which computer does the work. When a game launches or local GPU/VRAM gets busy, prompts automatically route to an idle PC on your LAN or Tailscale mesh.
+      </div>
+      <div class="row" style="margin-bottom:12px;">
+        <button id="btn-mode-auto" class="ok" onclick="setAutopilotMode('auto')">Autopilot (Auto-Offload When Gaming)</button>
+        <button id="btn-mode-game" class="sec" onclick="setAutopilotMode('game_protect')">Game Mode (Max FPS — Always Offload)</button>
+        <button id="btn-mode-local" class="sec" onclick="setAutopilotMode('local_first')">Local First</button>
+      </div>
+      <div class="row">
+        <input id="quick-chat-in" type="text" style="flex:1;min-width:260px;" placeholder="Ask anything (automatically picks the fastest idle machine while protecting your FPS)..." />
+        <button onclick="askNetwork()">Ask Network</button>
+      </div>
+      <pre id="quick-chat-out" style="margin-top:10px;display:none;"></pre>
+    </div>
+
     <div class="grid-2">
       <div class="card">
         <h3>
-          <span>Connect to the Network (Self-Discovery)</span>
+          <span>Zero-Click Network Discovery (LAN UDP + Tailscale)</span>
           <button class="sec" onclick="refreshMesh()">Refresh Mesh</button>
         </h3>
         <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">
-          Paste any peer node URL (Tailscale or LAN IP). Connecting swaps peer tables over 1-hop gossip so your network maps itself and routes scrubbed prompts automatically when local inference is unavailable.
+          Peers on your LAN and Tailscale tailnet discover each other automatically. Or paste any peer URL below to pair manually across subnets.
         </div>
-        <input id="seed-url" type="text" placeholder="http://192.168.1.50:8087  or  http://100.64.0.12:8087" />
+        <div class="row" style="margin-bottom:10px;">
+          <button class="ok" onclick="scanNetworkNow()">Scan Network Now</button>
+          <button class="sec" id="disc-toggle-btn" onclick="toggleDiscovery()">Toggle Auto-Discovery</button>
+        </div>
+        <input id="seed-url" type="text" placeholder="Optional manual seed URL: http://192.168.1.50:8088 or http://100.x.y.z:8088" />
         <div class="row">
-          <button class="ok" onclick="connectPeer()">Connect to Peer</button>
-          <span id="connect-msg" style="font-size:11px;color:var(--muted);">Ready to pair.</span>
+          <button onclick="connectPeer()">Connect to Peer</button>
+          <span id="connect-msg" style="font-size:11px;color:var(--muted);">Auto-discovery active.</span>
         </div>
         <div id="transport-badges" class="row"></div>
       </div>
@@ -842,7 +986,7 @@ def executive_cockpit() -> HTMLResponse:
       <div style="overflow-x:auto;">
         <table>
           <thead>
-            <tr><th>Node ID</th><th>Hostname</th><th>Advertised URL</th><th>GPUs</th><th>RAM (GB)</th><th>Status</th><th>Discovery</th></tr>
+            <tr><th>Node ID</th><th>Hostname</th><th>Advertised URL</th><th>GPUs</th><th>RAM (GB)</th><th>Load / Gaming</th><th>Status</th><th>Discovery</th></tr>
           </thead>
           <tbody id="peer-tbody"></tbody>
         </table>
@@ -962,14 +1106,51 @@ function populateSdkSnippet() {
     '# Anthropic(base_url="' + origin + '", api_key="local")';
 }
 
+let discoveryEnabled = true;
+
 async function refreshMesh() {
-  const [net, wal] = await Promise.all([
+  const [net, wal, disc, ap] = await Promise.all([
     fetch('/v1/mesh/peers').then(r => r.json()),
-    fetch('/v1/state/wal_status').then(r => r.json())
+    fetch('/v1/state/wal_status').then(r => r.json()),
+    fetch('/v1/mesh/discovery').then(r => r.json()),
+    fetch('/v1/mesh/autopilot').then(r => r.json())
   ]);
   const s = net.summary || {};
   const me = net.self || {};
   document.getElementById('node-pill').innerText = 'Node: ' + (me.node_id || 'local');
+
+  discoveryEnabled = !!disc.enabled;
+  const dp = document.getElementById('disc-pill');
+  dp.innerText = 'AUTO-DISCOVERY: ' + (disc.enabled ? 'ON' : 'OFF');
+  dp.className = 'pill ' + (disc.enabled ? 'ok' : '');
+  const dBtn = document.getElementById('disc-toggle-btn');
+  if (dBtn) dBtn.innerText = disc.enabled ? 'Pause Auto-Discovery' : 'Resume Auto-Discovery';
+
+  const wl = ap.workload || {};
+  const cfg = ap.config || {};
+  const dec = ap.decision || {};
+  const mp = document.getElementById('mode-pill');
+  if (dec.target === 'peer' && dec.selected_peer) {
+    mp.innerText = 'FPS GUARD: OFFLOADING -> ' + dec.selected_peer;
+    mp.className = 'pill ok';
+  } else if (wl.gaming_active) {
+    mp.innerText = 'GAMING ACTIVE (' + wl.reason + ')';
+    mp.className = 'pill';
+  } else {
+    mp.innerText = 'AUTOPILOT: LOCAL IDLE';
+    mp.className = 'pill ok';
+  }
+  document.getElementById('autopilot-status-line').innerText =
+    'Mode: ' + (cfg.mode || 'auto') + ' | Local GPU: ' + (wl.max_gpu_util_pct || 0) + '% util, ' +
+    (wl.max_vram_pct || 0) + '% VRAM | Route -> ' + (dec.target === 'peer' ? (dec.selected_peer || 'peer') : (me.hostname || 'local')) +
+    ' (' + (dec.reason || 'local_idle') + ')';
+
+  const modeMap = {auto: 'btn-mode-auto', game_protect: 'btn-mode-game', local_first: 'btn-mode-local'};
+  Object.entries(modeMap).forEach(([k, id]) => {
+    const b = document.getElementById(id);
+    if (b) b.className = (cfg.mode === k) ? 'ok' : 'sec';
+  });
+
   document.getElementById('m-nodes').innerText = s.total_nodes || 1;
   document.getElementById('m-peers').innerText = s.online_peers || 0;
   document.getElementById('m-gpus').innerText = s.total_gpus || 0;
@@ -986,6 +1167,7 @@ async function refreshMesh() {
     node_id: me.node_id,
     advertised_url: me.advertised_url,
     preferred_transport: (me.transports || {}).preferred_transport,
+    workload: wl,
     hardware: me.hardware,
     wal_mode: wal.journal_mode
   }, null, 2);
@@ -993,16 +1175,72 @@ async function refreshMesh() {
   const peers = net.peers || [];
   document.getElementById('peer-tbody').innerHTML = peers.length ? peers.map(p => {
     const hw = p.hardware || {};
+    const pwl = p.workload || {};
+    const loadLabel = pwl.gaming_active ? ('Gaming (' + (pwl.reason || 'busy') + ')') : ('Idle (' + (pwl.max_gpu_util_pct || 0) + '% GPU)');
     return '<tr>' +
       '<td>' + p.node_id + '</td>' +
       '<td>' + (p.hostname || '-') + '</td>' +
       '<td>' + p.advertised_url + '</td>' +
       '<td>' + (hw.gpu_count || 0) + '</td>' +
       '<td>' + (hw.memory_total_gb || 0) + '</td>' +
+      '<td>' + loadLabel + '</td>' +
       '<td>' + (p.health || 'online') + '</td>' +
       '<td>' + (p.via || 'direct') + '</td>' +
       '</tr>';
-  }).join('') : '<tr><td colspan="7" style="color:var(--muted);">No remote peers paired yet. Enter any peer URL above to connect.</td></tr>';
+  }).join('') : '<tr><td colspan="8" style="color:var(--muted);">No remote peers discovered yet. Click Scan Network Now or start the app on another PC.</td></tr>';
+}
+
+async function setAutopilotMode(mode) {
+  await fetch('/v1/mesh/autopilot', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({mode})
+  });
+  await refreshMesh();
+}
+
+async function askNetwork() {
+  const prompt = document.getElementById('quick-chat-in').value.trim();
+  if (!prompt) return;
+  const out = document.getElementById('quick-chat-out');
+  out.style.display = 'block';
+  out.innerText = 'Routing automatically to best idle machine...';
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({model: 'qwen2.5:7b', messages: [{role: 'user', content: prompt}]})
+  });
+  const body = await res.json();
+  if (!res.ok) {
+    out.innerText = JSON.stringify(body, null, 2);
+    return;
+  }
+  const pa = body.privacy_audit || {};
+  const reply = (((body.choices || [])[0] || {}).message || {}).content || JSON.stringify(body);
+  out.innerText = 'Computed automatically by ' + (pa.served_by_hostname || pa.served_by_node_id || 'local') +
+    ' [' + (pa.routing_reason || 'local_idle') + ']\n\n' + reply;
+  await refreshHeaderAndAudit();
+}
+
+async function scanNetworkNow() {
+  const msgEl = document.getElementById('connect-msg');
+  msgEl.innerText = 'Scanning LAN UDP & Tailscale tailnet...';
+  const res = await fetch('/v1/mesh/discover', {method: 'POST'});
+  const body = await res.json();
+  const disc = body.discovery || {};
+  msgEl.innerText = 'Scan #' + (disc.scan_count || 1) + ' complete | Tailscale hits: ' +
+    ((disc.last_sources || {}).tailscale || 0) + ' | Heartbeats: ' + ((disc.last_sources || {}).heartbeat || 0);
+  await refreshMesh();
+}
+
+async function toggleDiscovery() {
+  const res = await fetch('/v1/mesh/discovery/toggle', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({enabled: !discoveryEnabled})
+  });
+  await res.json();
+  await refreshMesh();
 }
 
 async function connectPeer() {

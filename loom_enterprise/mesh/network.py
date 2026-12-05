@@ -13,6 +13,7 @@ import uuid
 
 import httpx
 
+from loom_enterprise.mesh.workload import detect_local_workload
 from loom_enterprise.state.state_store import SQLiteWALStateStore
 from loom_enterprise.telemetry.hardware import get_hardware_snapshot
 
@@ -156,6 +157,7 @@ class MeshNetworkManager:
                 "gpu_count": len(hw["gpus"]),
                 "total_vram_mb": sum(int(g.get("total_mb", 0) or 0) for g in hw["gpus"]),
             },
+            "workload": detect_local_workload(hw_snapshot=hw),
             "status": "online",
             "timestamp": _utc_now(),
         }
@@ -194,6 +196,7 @@ class MeshNetworkManager:
             "hostname": str(peer_info.get("hostname") or node_id),
             "advertised_url": url,
             "hardware": peer_info.get("hardware", {}),
+            "workload": peer_info.get("workload", {}),
             "health": str(peer_info.get("health") or "online"),
             "last_seen": _utc_now(),
             "via": str(peer_info.get("via") or "direct"),
@@ -237,6 +240,7 @@ class MeshNetworkManager:
         seed_url: str,
         advertised_url: Optional[str] = None,
         timeout: float = 5.0,
+        via: str = "seed",
     ) -> Dict[str, Any]:
         """Connect this node to a seed node and exchange peer tables (self-networking)."""
         target = _normalize_url(seed_url)
@@ -250,7 +254,7 @@ class MeshNetworkManager:
         seed_node = payload.get("seed") or {}
         if seed_node.get("node_id") and seed_node.get("node_id") != self._node_id:
             seed_node.setdefault("advertised_url", target)
-            seed_node["via"] = "seed"
+            seed_node["via"] = via
             self.register_peer(seed_node)
 
         gossiped_count = 0
@@ -288,13 +292,21 @@ class MeshNetworkManager:
         if not candidates:
             return None
 
-        def _score(peer: Dict[str, Any]) -> tuple[int, int, float]:
+        def _score(peer: Dict[str, Any]) -> tuple[int, int, float, int, float]:
             hw = peer.get("hardware") or {}
+            wl = peer.get("workload") or {}
+            gpus = hw.get("gpus") or []
+            free_vram = sum(
+                max(0.0, float(g.get("total_mb", 0) or 0) - float(g.get("used_mb", 0) or 0))
+                for g in gpus
+                if isinstance(g, dict)
+            )
             vram = int(hw.get("total_vram_mb", 0) or 0)
             cores = int(hw.get("cpu_cores", 0) or 0)
             mem = float(hw.get("memory_available_gb", 0.0) or 0.0)
             online_bonus = 1 if peer.get("health") == "online" else 0
-            return (online_bonus, vram, cores + mem)
+            idle_bonus = 0 if (wl.get("gaming_active") or wl.get("gpu_busy")) else 1
+            return (online_bonus, idle_bonus, free_vram, vram, cores + mem)
 
         candidates.sort(key=_score, reverse=True)
         return candidates[0]
