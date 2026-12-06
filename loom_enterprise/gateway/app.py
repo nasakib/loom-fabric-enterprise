@@ -28,6 +28,13 @@ import httpx
 from pydantic import BaseModel, Field
 
 from loom_enterprise.audit.ledger import TamperEvidentAuditLedger
+from loom_enterprise.gateway.pwa import (
+    COMPANION_HTML,
+    ICON_SVG,
+    MANIFEST_JSON,
+    SERVICE_WORKER_JS,
+    render_loom_png,
+)
 from loom_enterprise.licensing.license_gate import LicenseError, verify_license_file
 from loom_enterprise.mesh.discovery import MeshAutoDiscovery
 from loom_enterprise.mesh.metering import UsageMeteringLedger
@@ -121,8 +128,8 @@ async def _lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Loom Fabric Enterprise",
-    version="1.3.0",
-    description="Downloadable Self-Networking AI App with Game-Aware Autopilot Compute, Auto-Discovery & Privacy Airlock",
+    version="1.4.0",
+    description="Downloadable Self-Networking AI App & Installable PWA Companion with Game-Aware Autopilot Compute",
     lifespan=_lifespan,
 )
 
@@ -241,7 +248,7 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ONLINE",
         "service": "Loom Fabric Enterprise",
-        "version": "1.3.0",
+        "version": "1.4.0",
         "timestamp": time.time(),
     }
 
@@ -853,12 +860,51 @@ def openmetrics() -> PlainTextResponse:
     return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
 
+@app.get("/manifest.webmanifest")
+def pwa_manifest() -> JSONResponse:
+    return JSONResponse(MANIFEST_JSON, media_type="application/manifest+json")
+
+
+@app.get("/sw.js")
+def pwa_service_worker() -> Response:
+    return Response(
+        content=SERVICE_WORKER_JS,
+        media_type="application/javascript",
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/icon.svg")
+def pwa_icon_svg() -> Response:
+    return Response(content=ICON_SVG, media_type="image/svg+xml")
+
+
+@app.get("/icon-192.png")
+def pwa_icon_192() -> Response:
+    return Response(content=render_loom_png(192), media_type="image/png")
+
+
+@app.get("/icon-512.png")
+def pwa_icon_512() -> Response:
+    return Response(content=render_loom_png(512), media_type="image/png")
+
+
+@app.get("/companion", response_class=HTMLResponse)
+def pwa_companion() -> HTMLResponse:
+    return HTMLResponse(COMPANION_HTML)
+
+
 @app.get("/", response_class=HTMLResponse)
 def executive_cockpit() -> HTMLResponse:
     return HTMLResponse(r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0e1627">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <title>Loom Fabric Enterprise — Network App</title>
 <style>
   :root { --bg:#070b14; --card:#0e1627; --border:#1e293b; --accent:#38bdf8; --ok:#10b981; --warn:#f59e0b; --bad:#ef4444; --text:#e2e8f0; --muted:#94a3b8; }
@@ -914,6 +960,8 @@ def executive_cockpit() -> HTMLResponse:
       <div class="pill" id="chain-pill">Checking Audit Chain...</div>
       <div class="pill" id="stat-pill">0 Redactions</div>
       <div class="pill" id="wal-pill">SQLite WAL</div>
+      <a class="pill" href="/companion" style="text-decoration:none;color:#7dd3fc;">Mobile PWA</a>
+      <button class="sec" id="install-pwa-btn" onclick="installMainPwa()" style="display:none;padding:5px 11px;border-radius:999px;font-size:11px;">Install App</button>
     </div>
   </div>
 
@@ -1396,6 +1444,25 @@ async function exportAudit(fmt) {
   a.href = URL.createObjectURL(blob);
   a.download = 'loom_enterprise_audit.' + fmt;
   a.click();
+}
+
+let mainDeferredPrompt = null;
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => undefined);
+}
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  mainDeferredPrompt = e;
+  const b = document.getElementById('install-pwa-btn');
+  if (b) b.style.display = 'inline-block';
+});
+async function installMainPwa() {
+  if (!mainDeferredPrompt) return;
+  mainDeferredPrompt.prompt();
+  await mainDeferredPrompt.userChoice;
+  mainDeferredPrompt = null;
+  const b = document.getElementById('install-pwa-btn');
+  if (b) b.style.display = 'none';
 }
 
 populateSdkSnippet();

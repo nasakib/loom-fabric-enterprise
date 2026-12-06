@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loom-fabric-enterprise"
-version = "1.3.0"
-description = "Zero-Config AI App with Game-Aware Autopilot Compute, Mesh Auto-Discovery & Privacy Airlock"
+version = "1.4.0"
+description = "Zero-Config AI App & Installable PWA Companion with Game-Aware Autopilot Compute"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

@@ -37,7 +37,7 @@ loom-enterprise demo
 docker compose up --build
 ```
 
-Opening the app launches a standalone desktop window at `http://127.0.0.1:8087/` (or opens your browser) with 4 tabs:
+Opening the app launches a standalone desktop window at `http://127.0.0.1:8087/` (or installable mobile PWA companion at **`http://<your-node-ip>:8087/companion`** / `:8088/companion` on phone or desktop Edge/Chrome):
 1. **Network & Connect** — Auto-detects localhost/LAN/Tailscale transports, connects to any peer URL, swaps peer tables via 1-hop gossip, and pools GPU/VRAM/CPU/RAM metrics.
 2. **Privacy Airlock** — Runs live PII/secret redaction -> local model / remote peer failover (sending *only* scrubbed text) -> local rehydration, plus SDK snippets.
 3. **Audit Chain** — Verifies the SHA-256 tamper-evident hash chain and exports CSV/JSON audit trails (`enterprise_compliance`).

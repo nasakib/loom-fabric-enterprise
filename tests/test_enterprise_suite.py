@@ -638,3 +638,40 @@ def test_game_mode_autopilot_offloads_before_touching_local_gpu(tmp_path: Path, 
     assert r_gp.status_code == 200
     assert r_gp.headers["X-Loom-Route-Reason"] == "game_protect_mode"
     assert calls[0]["url"] == "http://idle-box:8088/v1/chat/completions"
+
+
+def test_pwa_companion_manifest_icons_and_sw(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("LOOM_ENTERPRISE_DB", str(tmp_path / "pwa.db"))
+    client = TestClient(app)
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert 'href="/manifest.webmanifest"' in home.text
+    assert "/companion" in home.text
+
+    comp = client.get("/companion")
+    assert comp.status_code == 200
+    assert "Loom Mesh Companion" in comp.text
+    assert "serviceWorker" in comp.text
+
+    man = client.get("/manifest.webmanifest")
+    assert man.status_code == 200
+    assert "application/manifest+json" in man.headers["content-type"]
+    man_json = man.json()
+    assert man_json["start_url"] == "/companion"
+    assert man_json["display"] == "standalone"
+    assert len(man_json["icons"]) >= 3
+
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert sw.headers.get("service-worker-allowed") == "/"
+    assert "CACHE_NAME" in sw.text
+
+    svg = client.get("/icon.svg")
+    assert svg.status_code == 200
+    assert "<svg" in svg.text
+
+    png192 = client.get("/icon-192.png")
+    png512 = client.get("/icon-512.png")
+    assert png192.status_code == 200 and png192.content.startswith(b"\x89PNG\r\n\x1a\n")
+    assert png512.status_code == 200 and png512.content.startswith(b"\x89PNG\r\n\x1a\n")
